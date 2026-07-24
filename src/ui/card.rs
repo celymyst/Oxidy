@@ -2,7 +2,7 @@ use std::any::Any;
 
 use crossterm::style::{ContentStyle, Stylize, Color};
 
-use crate::{types::{RenderCell, Grid}, ui::ui_element::UiElement};
+use crate::{render::{RenderCell, Grid}, ui::ui_element::UiElement};
 
 #[derive(Clone, PartialEq)]
 pub enum CardType {

@@ -6,9 +6,9 @@ use wgpu_glyph::ab_glyph::{self, Font, FontArc, ScaleFont};
 
 use super::{Layer, get_font};
 use crate::plugins::config::Config;
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 use crate::ui::ui_manager::UiManager;
-use crate::renderer::wgpu::utils::{hex_to_wgpu_color, calculate_gutter_width, status_bar_height};
+use crate::render::gui::utils::{hex_to_wgpu_color, calculate_gutter_width, status_bar_height};
 
 pub struct GutterLayer {
     glyph_brush: GlyphBrush<()>,

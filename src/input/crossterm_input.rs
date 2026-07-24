@@ -2,35 +2,9 @@ use std::{io, time::Duration};
 
 use crossterm::event::{poll, read, Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 
-use crate::{buffer::BufferLocation, types::EditorMode};
-
-use crate::types::{Key, Modifiers, Direction};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MouseButton {
-    Left,
-    Right,
-    Middle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MouseType {
-    Down(MouseButton, u16, u16),
-    Up(MouseButton, u16, u16),
-    Drag(MouseButton, u16, u16),
-    Move(u16, u16),
-}
-
-#[derive(Debug, Clone)]
-pub enum InputEvent {
-    Key { key: Key, modifiers: Modifiers },
-    Mouse(MouseType),
-    Scroll(Direction),
-}
-
-pub trait InputHandler {
-    fn poll(&mut self) -> io::Result<Option<InputEvent>>;
-}
+use crate::core::types::Direction;
+use crate::input::InputHandler;
+use crate::keymap::event::{InputEvent, Key, Modifiers};
 
 pub struct CrosstermInput;
 
@@ -84,19 +58,5 @@ impl CrosstermInput {
                 super_key: false,
             },
         }
-    }
-}
-
-pub struct WgpuInput;
-
-impl InputHandler for WgpuInput {
-    fn poll(&mut self) -> io::Result<Option<InputEvent>> {
-        Ok(None)
-    }
-}
-
-impl WgpuInput {
-    pub fn new() -> Self {
-        Self
     }
 }

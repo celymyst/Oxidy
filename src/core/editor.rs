@@ -1,5 +1,3 @@
-#![allow(non_snake_case)]
-
 use std::io::{self, Read};
 use std::sync::mpsc::Sender;
 use std::fs::File;
@@ -8,21 +6,10 @@ use std::collections::HashMap;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::buffer::{Buffer, BufferView};
-use crate::input::InputHandler;
-use crate::types::{BufferId, ViewId, EditorAction, Direction};
-
-use crate::plugins::plugin_manager::PluginManager;
-use crate::renderer::Renderer;
-use crate::services::lsp_service::{LspService, LspServiceEvent};
-use crate::types::{EditorEvent, EditorMode, Size, Token};
-use crate::highlighter::Highlighter;
-use crate::ui::command::Command;
-use crate::ui::status_bar::StatusBar;
-use crate::ui::ui_manager::UiManager;
-use crate::ui::card::Card;
-use crate::log_manager::LogManager;
-use crate::command::{self, CommandManager};
+use crate::core::buffer::{Buffer, BufferView};
+use crate::core::types::{BufferId, ViewId, Direction};
+use crate::core::commands::EditorAction;
+use crate::core::types::{EditorEvent, EditorMode, Size, Token};
 
 #[macro_export]
 macro_rules! elog {

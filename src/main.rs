@@ -7,20 +7,15 @@ use std::panic;
 use std::sync::Arc;
 
 pub mod app;
-pub mod types;
-pub mod highlighter;
-pub mod editor;
-pub mod plugins;
-pub mod lsp;
-pub mod buffer;
-pub mod renderer;
+pub mod core;
+pub mod diagnostics;
 pub mod input;
+pub mod keymap;
+pub mod lsp;
+pub mod plugins;
+pub mod render;
 pub mod services;
 pub mod ui;
-pub mod log_manager;
-pub mod command;
-pub mod keymap;
-pub mod logger;
 
 use crossterm::cursor;
 use crossterm::terminal;
@@ -36,20 +31,22 @@ use winit::event::Ime;
 use winit::keyboard::Key::Character;
 
 use crate::input::{InputHandler, CrosstermInput, WgpuInput};
-use crate::renderer::Renderer;
-use crate::renderer::wgpu::renderer::WgpuRenderer;
-use crate::renderer::crossterm::CrossTermRenderer;
-use crate::types::{Size, EditorAction, Direction, Key};
+use crate::render::Renderer;
+use crate::render::gui::renderer::WgpuRenderer;
+use crate::render::tui::CrossTermRenderer;
+use crate::core::types::{Size, Direction};
+use crate::core::commands::EditorAction;
+use crate::keymap::event::Key;
 
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 use crate::plugins::config::Config;
 use crate::ui::ui_manager::UiManager;
 
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {{
-        $crate::logger::LOGGER
-            .get_or_init(|| $crate::logger::Logger::new())
+        $crate::diagnostics::LOGGER
+            .get_or_init(|| $crate::diagnostics::Logger::new())
             .log(format!($($arg)*));
     }};
 }
@@ -58,7 +55,7 @@ use std::time::{Instant, Duration};
 use std::collections::HashMap;
 
 struct KeyRepeatState {
-    last_movement: Option<HashMap<crate::types::Key, Instant>>,
+    last_movement: Option<HashMap<Key, Instant>>,
 }
 
 fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
@@ -158,14 +155,14 @@ fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
 
                     match input_data.state {
                         ElementState::Pressed => {
-                            let modifiers = crate::types::Modifiers {
+                            let modifiers = crate::keymap::event::Modifiers {
                                 shift: false,
                                 ctrl: false,
                                 alt: false,
                                 super_key: false,
                             };
 
-                            let input = crate::input::InputEvent::Key {
+                            let input = crate::keymap::event::InputEvent::Key {
                                 key,
                                 modifiers
                             };

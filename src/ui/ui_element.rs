@@ -1,6 +1,6 @@
 use std::any::Any;
 
-use crate::types::{RenderCell, Grid};
+use crate::render::{RenderCell, Grid};
 
 pub trait UiElement {
     fn as_any(&self) -> &dyn Any;

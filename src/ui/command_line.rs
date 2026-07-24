@@ -2,7 +2,7 @@ use std::any::Any;
 
 use crossterm::style::{Color, Stylize};
 
-use crate::{types::{RenderCell, Grid}, ui::ui_element::UiElement};
+use crate::{render::{RenderCell, Grid}, ui::ui_element::UiElement};
 
 pub struct Command {
     pub command: String,

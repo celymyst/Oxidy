@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::cell::RefCell;
 
-use crate::types::Token;
+use crate::core::types::Token;
 use crossterm::style::Color;
 use regex::Regex;
 

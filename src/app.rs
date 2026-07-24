@@ -7,17 +7,19 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
-use crate::types::{EditorAction, EditorEvent, EditorMode, Size, Direction};
-use crate::editor::Editor;
-use crate::command::{self, CommandManager};
-use crate::highlighter::Highlighter;
+use crate::core::types::{EditorEvent, EditorMode, Size};
+use crate::core::commands::EditorAction;
+use crate::core::editor::Editor;
+use crate::core::commands::registry::{self as command, CommandManager};
+use crate::core::highlighter::Highlighter;
 use crate::plugins::plugin_manager::PluginManager;
 use crate::services::lsp_service::{LspService, LspServiceEvent, LspState};
 use crate::ui::ui_manager::UiManager;
 use crate::ui::status_bar::StatusBar;
-use crate::ui::command::Command;
-use crate::renderer::Renderer;
-use crate::input::{InputHandler, InputEvent};
+use crate::ui::command_line::Command;
+use crate::render::Renderer;
+use crate::input::InputHandler;
+use crate::keymap::event::InputEvent;
 use crate::plugins::config::Config;
 use crate::keymap::Keymap;
 use crate::log;
@@ -50,33 +52,7 @@ impl App {
         let command = Command::new();
         ui.add(command);
 
-        let mut keymap = Keymap::new();
-
-        keymap
-            .normal()
-                .map("i", EditorAction::ChangeMode(EditorMode::Insert))
-                .map(":", EditorAction::ChangeMode(EditorMode::Command))
-                .map("<Up>", EditorAction::MoveCursor(Direction::Up))
-                .map("<Down>", EditorAction::MoveCursor(Direction::Down))
-                .map("<Left>", EditorAction::MoveCursor(Direction::Left))
-                .map("<Right>", EditorAction::MoveCursor(Direction::Right))
-                .map("w", EditorAction::SaveCurrentBuffer)
-                .map("q", EditorAction::QuitRequested);
-        keymap.insert()
-                .map("<Backspace>", EditorAction::DeleteChar)
-                .map("<Enter>", EditorAction::InsertNewline)
-                .map("<Up>", EditorAction::MoveCursor(Direction::Up))
-                .map("<Down>", EditorAction::MoveCursor(Direction::Down))
-                .map("<Left>", EditorAction::MoveCursor(Direction::Left))
-                .map("<Right>", EditorAction::MoveCursor(Direction::Right))
-                .map("<Esc>", EditorAction::ChangeMode(EditorMode::Normal));
-        keymap.command()
-                .map("<Left>", EditorAction::MoveCursor(Direction::Left))
-                .map("<Right>", EditorAction::MoveCursor(Direction::Right))
-                .map("<Backspace>", EditorAction::DeleteCommandChar)
-                .map("<Enter>", EditorAction::ExecuteCommand)
-                .map("<Esc>", EditorAction::ChangeMode(EditorMode::Normal));
-
+        let mut keymap = crate::keymap::vim::build();
 
         let config = Config::default();
 
