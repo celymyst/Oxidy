@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::types::{Size, EditorMode, BufferId, Cursor, ScrollOffset, ViewId};
-use crate::highlighter::Highlighter;
+use crate::core::types::{Size, EditorMode, BufferId, Cursor, ScrollOffset, ViewId};
+use crate::core::highlighter::Highlighter;
 
 
 #[derive(Debug, Clone)]

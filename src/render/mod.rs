@@ -1,13 +1,15 @@
-pub mod crossterm;
-pub mod wgpu_renderer;
-pub mod wgpu;
+pub mod cell;
+pub mod tui;
+pub mod gui;
 
-use crate::buffer::{Buffer, BufferView};
-use crate::highlighter::Highlighter;
+pub use cell::{RenderCell, Grid, RenderLine, RenderBuffer, Rect};
+
+use crate::core::buffer::BufferView;
+use crate::core::editor::Editor;
+use crate::core::highlighter::Highlighter;
+use crate::core::types::{EditorMode, Size, ViewId};
 use crate::plugins::config::Config;
-use crate::types::{EditorMode, Size, RenderCell, Grid, Rect, ViewId};
 use crate::ui::ui_manager::UiManager;
-use crate::editor::Editor;
 
 pub trait Renderer {
     fn begin_frame(&mut self);
@@ -18,6 +20,8 @@ pub trait Renderer {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
-pub trait Layer {
+/// Distinct from `gui::layer::Layer` (the GPU-specific draw trait) —
+/// this one produces a backend-agnostic `Grid<RenderCell>`.
+pub trait PresentationLayer {
     fn render(editor: &Editor, view: &BufferView, ui: &UiManager, config: &Config, rect: Rect) -> Grid<RenderCell>;
 }

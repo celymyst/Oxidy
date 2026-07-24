@@ -1,3 +1,3 @@
-pub mod LspMessage;
-pub mod LspResponse;
-pub mod LspClient;
+pub mod message;
+pub mod response;
+pub mod client;

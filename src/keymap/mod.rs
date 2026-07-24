@@ -1,7 +1,11 @@
+pub mod event;
+pub mod vim;
+
 use std::collections::HashMap;
 
-use crate::types::{Key, Modifiers, EditorAction, EditorMode};
-use crate::input::InputEvent;
+use crate::core::commands::EditorAction;
+use crate::core::types::EditorMode;
+use crate::keymap::event::{InputEvent, Key, Modifiers};
 
 #[derive(Hash, Eq, PartialEq, Debug, Clone)]
 pub struct KeyCombo {

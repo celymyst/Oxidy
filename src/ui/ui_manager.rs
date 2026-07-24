@@ -1,4 +1,4 @@
-use crate::{types::{RenderBuffer, RenderCell, Grid}, ui::ui_element::UiElement};
+use crate::{render::{RenderBuffer, RenderCell, Grid}, ui::ui_element::UiElement};
 
 pub struct UiManager {
     elements: Vec<Box<dyn UiElement>>,

@@ -6,16 +6,17 @@ use winit::dpi::PhysicalSize;
 
 use std::sync::Arc;
 
-use crate::buffer::{Buffer, BufferView};
-use crate::highlighter::Highlighter;
+use crate::core::buffer::{Buffer, BufferView};
+use crate::core::highlighter::Highlighter;
 use crate::plugins::config::Config;
-use crate::types::{EditorMode, Size, RenderCell, Grid, Rect, ViewId};
+use crate::core::types::{EditorMode, Size, ViewId};
+use crate::render::{RenderCell, Grid, Rect};
 use crate::ui::ui_manager::UiManager;
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 
-use crate::renderer::wgpu::layer::{Layer, background::BackgroundLayer, text::TextLayer, gutter::GutterLayer, cursor::CursorLayer, ui::UiLayer};
-use crate::renderer::wgpu::utils::{hex_to_wgpu_color, srgb_to_linear};
-use crate::renderer::Renderer;
+use crate::render::gui::layer::{Layer, background::BackgroundLayer, text::TextLayer, gutter::GutterLayer, cursor::CursorLayer, ui::UiLayer};
+use crate::render::gui::utils::{hex_to_wgpu_color, srgb_to_linear};
+use crate::render::Renderer;
 
 pub struct WgpuRenderer {
     pub surface: Surface<'static>,

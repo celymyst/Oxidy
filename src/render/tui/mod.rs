@@ -1,3 +1,6 @@
+mod gutter_layer;
+pub use gutter_layer::GutterLayer;
+
 use std::io::{self, stdout, Stdout, Write, StdoutLock};
 
 use crossterm::cursor::SetCursorStyle;
@@ -9,96 +12,17 @@ use crossterm::{queue, ExecutableCommand};
 use unicode_width::UnicodeWidthStr;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::highlighter::Highlighter;
+use crate::core::highlighter::Highlighter;
 use crate::plugins::config::Config;
-use crate::renderer::{Renderer, Layer};
-use crate::buffer::{Buffer, BufferView};
-use crate::types::{Token, EditorMode, RenderBuffer, RenderCell, RenderLine, Size, Grid, Rect, ViewId};
-use crate::ui::command::Command;
+use crate::render::{Renderer, PresentationLayer};
+use crate::core::buffer::{Buffer, BufferView};
+use crate::core::types::{Token, EditorMode, Size, ViewId};
+use crate::render::{RenderBuffer, RenderCell, RenderLine, Grid, Rect};
+use crate::ui::command_line::Command;
 use crate::ui::ui_manager::UiManager;
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 
 use crate::log;
-
-pub struct GutterLayer;
-
-impl Layer for GutterLayer {
-    fn render(editor: &Editor, view: &BufferView, ui: &UiManager, config: &Config, rect: Rect) -> Grid<RenderCell> {
-        let mut grid = Grid::new(
-            rect.rows as usize,
-            rect.cols as usize,
-            RenderCell::blank()
-        );
-
-        let active_view = match editor.active_view() {
-            Some(v) => v,
-            None => {
-                for row in 0..rect.rows as usize {
-                    grid.cells[row][0] = RenderCell::space(config);
-                    grid.cells[row][1] = RenderCell::space(config);
-                    grid.cells[row][2] = RenderCell::space(config);
-                    grid.cells[row][3] = RenderCell::tilde(config);
-                    grid.cells[row][4] = RenderCell::space(config);
-                }
-                return grid;
-            }
-        };
-
-        let gutter_width = rect.cols as usize;
-        let buffer = editor.buffer(&view.buffer).unwrap();
-        let total_lines = buffer.lines.len();
-
-        let scroll = view.scroll.vertical;
-        let cursor_line = view.cursor.row;
-
-        let use_relative = config.opt.relative_numbers.unwrap();
-
-        for screen_row in 0..rect.rows as usize {
-            let buffer_row = screen_row + scroll;
-
-            if buffer_row >= total_lines {
-                for col in 0..gutter_width {
-                    grid.cells[screen_row][col] = RenderCell::space(config);
-                }
-                grid.cells[screen_row][gutter_width - 2] = RenderCell::tilde(config);
-                continue;
-            }
-
-            let line_number: i32 = if use_relative {
-                let dist = (cursor_line as i32 - buffer_row as i32).abs();
-                if dist == 0 {
-                    (buffer_row + 1) as i32
-                } else {
-                    dist
-                }
-            } else {
-                (buffer_row + 1) as i32
-            };
-
-            let text = format!("{:>width$} ", line_number, width = gutter_width - 1);
-
-            for (i, ch) in text.chars().enumerate() {
-                let mut fg = Color::DarkGrey;
-
-                if buffer_row == cursor_line && view.id == active_view.id {
-                    fg = config.current_theme().foreground();
-                }
-
-                grid.cells[screen_row][i] = RenderCell { 
-                    ch: ch, 
-                    style: ContentStyle::new()
-                        .on(config.current_theme().background())
-                        .with(fg),
-                    transparent: false
-                };
-            }
-        }
-
-        
-        grid
-    }
-}
-
 
 pub struct TextLayer;
 
@@ -174,7 +98,7 @@ impl TextLayer {
 }
 
 
-impl Layer for TextLayer {
+impl PresentationLayer for TextLayer {
     fn render(editor: &Editor, view: &BufferView, ui: &UiManager, config: &Config, rect: Rect) -> Grid<RenderCell> {
         let mut grid = Grid::new(
             rect.rows as usize,
@@ -194,7 +118,7 @@ impl Layer for TextLayer {
 
 pub struct UiLayer;
 
-impl Layer for UiLayer {
+impl PresentationLayer for UiLayer {
     fn render(editor: &Editor, view: &BufferView, ui: &UiManager, config: &Config, rect: Rect) -> Grid<RenderCell> {
         let mut grid = Grid::new(
             rect.rows as usize,
@@ -205,7 +129,7 @@ impl Layer for UiLayer {
         ui.render(&mut grid);
 
         grid
-    }        
+    }
 }
 
 pub struct Composite;
@@ -217,7 +141,7 @@ impl Composite {
     ) -> Grid<RenderCell> {
 
         let mut out = gutter.clone();
-        
+
         for row in 0..out.rows() {
             out.cells[row].extend_from_slice(&text.cells[row]);
         }
@@ -258,7 +182,7 @@ impl CrossTermRenderer {
         terminal::enable_raw_mode().expect("Could not enable raw mode.");
         output.execute(EnableMouseCapture).expect("Could not enable mouse capture.");
 
-        Self { 
+        Self {
             size: size.clone(),
             previous_frame: Grid::new(
                 size.rows as usize,
@@ -292,7 +216,7 @@ impl CrossTermRenderer {
 
         self.previous_frame = frame;
     }
-    
+
     fn draw_render_line(
         &self,
         output: &mut StdoutLock,
@@ -391,7 +315,7 @@ impl Renderer for CrossTermRenderer {
         if let Some(active_view) = editor.active_view() {
             let cursor_pos = active_view.cursor.clone();
             let line_length = editor.active_buffer().unwrap().line(cursor_pos.row).unwrap().len();
-            
+
             let mut col = cursor_pos.col.min(line_length);
             let mut row = cursor_pos.row  + ui.top_offset()- active_view.scroll.vertical;
 

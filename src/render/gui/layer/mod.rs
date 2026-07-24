@@ -10,13 +10,13 @@ use winit::dpi::PhysicalSize;
 use wgpu_glyph::ab_glyph::{Font, FontArc};
 
 use crate::plugins::config::Config;
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 use crate::ui::ui_manager::UiManager;
-use crate::types::ViewId;
+use crate::core::types::ViewId;
 
 pub fn get_font() -> FontArc {
     let font = FontArc::try_from_slice(include_bytes!(
-        "../../../JetBrainsMono-Regular.ttf"
+        "../../../../assets/fonts/JetBrainsMono-Regular.ttf"
     )).expect("Could not prepare font glyph_brush.");
 
     font

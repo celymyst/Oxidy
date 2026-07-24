@@ -2,8 +2,8 @@ use std::any::Any;
 
 use crossterm::style::{Color, StyledContent, Stylize};
 
-use crate::{types::{RenderCell, Grid}, ui::ui_element::UiElement};
-use crate::types::{Cursor, EditorMode};
+use crate::{render::{RenderCell, Grid}, ui::ui_element::UiElement};
+use crate::core::types::{Cursor, EditorMode};
 
 pub struct StatusBar {
     pub name: String,

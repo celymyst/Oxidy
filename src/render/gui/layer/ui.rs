@@ -7,9 +7,9 @@ use wgpu_glyph::ab_glyph::FontArc;
 use super::{Layer, get_font};
 use super::gutter::GutterLayer;
 use crate::plugins::config::Config;
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 use crate::ui::ui_manager::UiManager;
-use crate::renderer::wgpu::utils::{hex_to_wgpu_color, calculate_gutter_width, status_bar_height};
+use crate::render::gui::utils::{hex_to_wgpu_color, calculate_gutter_width, status_bar_height};
 
 pub struct UiLayer {
     glyph_brush: GlyphBrush<()>,

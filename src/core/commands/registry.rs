@@ -1,7 +1,7 @@
 use std::io::Result;
 use std::collections::HashMap;
 
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 
 pub type CommandFn = fn(&mut Editor, Vec<String>) -> Result<()>;
 

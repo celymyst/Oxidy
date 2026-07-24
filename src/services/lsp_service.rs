@@ -10,14 +10,14 @@ use std::fs::write;
 use crossterm::style::Color;
 use serde_json::Value;
 
-use crate::buffer::Buffer;
-use crate::lsp::LspResponse::LspDiagnostics;
+use crate::core::buffer::Buffer;
+use crate::lsp::response::LspDiagnostics;
 use crate::{
     lsp::{
-        LspMessage::{DidOpenParams, InitializeClientCapabilities, TextDocumentClientCapabilities, TextDocumentSyncClientCapabilities, InitializeParams, InitializedParams, LspMessage, SemanticTokenParams, SemanticTokenTextDocumentItem, TextDocumentItem}, 
-        LspResponse::{LspResponse, LspResponseResult, LspSemanticResponseResult, SemanticTokensFull}
-    }, 
-    types::Token
+        message::{DidOpenParams, InitializeClientCapabilities, TextDocumentClientCapabilities, TextDocumentSyncClientCapabilities, InitializeParams, InitializedParams, LspMessage, SemanticTokenParams, SemanticTokenTextDocumentItem, TextDocumentItem},
+        response::{LspResponse, LspResponseResult, LspSemanticResponseResult, SemanticTokensFull}
+    },
+    core::types::Token
 };
 use crate::plugins::theme::Theme;
 use crate::log;

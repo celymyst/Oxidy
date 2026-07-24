@@ -4,9 +4,9 @@ use winit::dpi::PhysicalSize;
 
 use super::Layer;
 use crate::plugins::config::Config;
-use crate::editor::Editor;
+use crate::core::editor::Editor;
 use crate::ui::ui_manager::UiManager;
-use crate::renderer::wgpu::utils::hex_to_wgpu_color;
+use crate::render::gui::utils::hex_to_wgpu_color;
 
 pub struct BackgroundLayer;
 

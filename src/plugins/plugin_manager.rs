@@ -8,7 +8,7 @@ use rhai::{module_resolvers::FileModuleResolver, serde::{from_dynamic, to_dynami
 
 use std::collections::HashMap;
 
-use crate::buffer::Buffer;
+use crate::core::buffer::Buffer;
 use crate::plugins::config::Config;
 use crate::plugins::theme::Theme;
 
