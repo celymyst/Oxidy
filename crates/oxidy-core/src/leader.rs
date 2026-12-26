@@ -34,6 +34,7 @@ static FILE: &[Node] = &[
     run('n', "new file", "enew"),
     run('e', "reload from disk", "e!"),
     run('t', "file tree", "tree"),
+    run('d', "directory buffer", "oil"),
 ];
 
 static BUFFER: &[Node] = &[

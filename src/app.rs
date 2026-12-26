@@ -8,6 +8,7 @@ use crate::core::editor::Editor;
 use crate::core::commands::registry::{self as command, CommandManager};
 use crate::plugins::plugin_manager::PluginManager;
 use crate::services::lsp_service::{LspService, LspServiceEvent};
+use crate::ide::Ide;
 use crate::ui::mode::mode_info;
 use crate::render::Renderer;
 use crate::input::InputHandler;
@@ -39,6 +40,8 @@ pub struct App {
     pub input: Box<dyn InputHandler>,
     pub config: Config,
     pub key_repeat: KeyRepeatState,
+    /// Running commands and the git views.
+    pub ide: Ide,
 
     pub event_receiver: Receiver<EditorEvent>,
 
@@ -100,6 +103,7 @@ impl App {
             input,
             config,
             key_repeat,
+            ide: Ide::default(),
 
             event_receiver,
             applied_tab_size: None,
@@ -128,6 +132,7 @@ impl App {
         self.poll_plugin_events();
         self.poll_lsp_events();
         self.run_host_requests();
+        self.ide.poll(&mut self.editor);
 
         let mut delta_requested = false;
         while let Ok(event) = self.event_receiver.try_recv() {
@@ -204,6 +209,11 @@ impl App {
             let mut words = line.split_whitespace().map(|s| s.to_string());
             let Some(name) = words.next() else { continue };
             let args: Vec<String> = words.collect();
+
+            let rest = line.trim_start()[name.len()..].to_string();
+            if self.ide.handle(&name, &rest, &mut self.editor) {
+                continue;
+            }
 
             if self.commands.contains(&name) {
                 let _ = self.commands.execute(&name, args, &mut self.editor);

@@ -181,6 +181,10 @@ pub struct Editor {
     pub(crate) area: (usize, usize),
     pub tree: FileTree,
     pub(crate) tree_g: bool,
+    pub(crate) diags: crate::ide::Diagnostics,
+    /// The buffer `:cnext` walks and the line it last used.
+    pub(crate) qf_doc: Option<usize>,
+    pub(crate) qf_line: Option<usize>,
     /// Keys typed after the leader so far; `Some` while the leader is open.
     pub(crate) leader: Option<Vec<char>>,
     pub(crate) ctrl_w: bool,
@@ -256,6 +260,9 @@ impl Editor {
             area: (0, 0),
             tree: FileTree::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
             tree_g: false,
+            diags: Default::default(),
+            qf_doc: None,
+            qf_line: None,
             leader: None,
             ctrl_w: false,
             bracket: None,
@@ -530,6 +537,10 @@ impl Editor {
     }
 
     fn after_key(&mut self) {
+        let doc = self.w().doc;
+        if std::mem::take(&mut self.docs[doc].blocked) {
+            self.error("E21: Cannot make changes, this buffer is read-only");
+        }
         self.clamp_cursor();
         self.ensure_visible();
         self.finish_insert_once();
@@ -593,6 +604,10 @@ impl Editor {
     // ----- insert mode -----
 
     pub(crate) fn enter_insert(&mut self, count: usize, replace: bool) {
+        if self.doc().readonly {
+            self.error("E21: Cannot make changes, this buffer is read-only");
+            return;
+        }
         self.mode = if replace { Mode::Replace } else { Mode::Insert };
         self.insert = Some(InsertState {
             start: self.cursor(),

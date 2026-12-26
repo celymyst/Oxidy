@@ -6,7 +6,8 @@ pub mod key;
 pub mod text;
 pub mod undo;
 
-pub use doc::{Document, TextChange};
+pub use doc::{DocKind, Document, OutKind, TextChange};
+pub use ide::{parse_location, Diagnostic, Diagnostics, Severity};
 pub use key::{Key, KeyEvent, Modifiers, parse_keys};
 pub use text::{Pos, Text};
 pub mod cmd;
@@ -18,6 +19,7 @@ pub mod editor;
 mod ex;
 mod ops;
 pub mod complete;
+mod ide;
 pub mod layout;
 pub mod leader;
 pub mod shell;

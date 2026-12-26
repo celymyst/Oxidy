@@ -105,7 +105,7 @@ impl Editor {
         self.last_ex = line.to_string();
         // `buffer-next` and the other long names stand for an Ex line
         let head_end = line.find(char::is_whitespace).unwrap_or(line.len());
-        if let Some(n) = crate::leader::named(&line[..head_end]) {
+        if let Some(n) = crate::leader::named(&line[..head_end]).filter(|n| n.line != &line[..head_end]) {
             let tail = line[head_end..].trim_start();
             let expanded = if tail.is_empty() { n.line.to_string() } else { format!("{} {}", n.line, tail) };
             return self.run_ex(&expanded);
@@ -224,6 +224,25 @@ impl Editor {
             }
             "ene" | "enew" => self.new_buffer(),
             "scratch" => self.scratch_buffer(),
+            "undotree" | "UndotreeToggle" => self.show_undo_tree(),
+            "oil" | "Oil" | "dir" => {
+                let dir = if args.is_empty() {
+                    match self.doc().kind.clone() {
+                        crate::doc::DocKind::Oil { dir, .. } => dir,
+                        _ => self.doc().path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| self.tree.root.clone()),
+                    }
+                } else if std::path::Path::new(args).is_absolute() {
+                    std::path::PathBuf::from(args)
+                } else {
+                    self.tree.root.join(args)
+                };
+                self.open_oil(&dir);
+            }
+            "cn" | "cnext" => self.next_location(false),
+            "cp" | "cprev" | "cprevious" | "cN" => self.next_location(true),
+            "diag" | "diagnostics" => self.show_diagnostics(),
+            "dnext" | "dn" => self.goto_diagnostic(false),
+            "dprev" | "dp" | "dprevious" => self.goto_diagnostic(true),
             "tree" | "NvimTreeToggle" => self.toggle_tree(),
             "fin" | "find" => self.ex_find(args),
             "qa" | "qall" | "quita" | "quitall" => {
@@ -328,6 +347,14 @@ impl Editor {
 
     fn ex_write(&mut self, args: &str, quit: bool, bang: bool) {
         let di = self.w().doc;
+        if matches!(self.docs[di].kind, crate::doc::DocKind::Oil { .. }) {
+            self.apply_oil(bang);
+            return;
+        }
+        if !matches!(self.docs[di].kind, crate::doc::DocKind::File) && self.docs[di].path.is_none() && args.is_empty() {
+            self.error("E382: Cannot write, buffer is not a file");
+            return;
+        }
         let result = if args.is_empty() { self.docs[di].save() } else { self.docs[di].save_as(args) };
         match result {
             Ok(()) => {

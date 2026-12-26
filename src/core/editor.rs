@@ -37,9 +37,6 @@ pub struct Editor {
     pub pending_open: Vec<String>,
     /// Current git branch of the project, empty outside a repository.
     pub branch: String,
-    /// Diagnostic counts for the status line.
-    pub warnings: usize,
-    pub errors: usize,
 }
 
 impl Editor {
@@ -51,8 +48,6 @@ impl Editor {
             pending_ex: Vec::new(),
             pending_open: Vec::new(),
             branch: String::new(),
-            warnings: 0,
-            errors: 0,
         }
     }
 

@@ -20,8 +20,37 @@ struct Tx {
     before: usize,
 }
 
+/// What a buffer holds besides a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocKind {
+    File,
+    /// Output of a command. The kind says what Enter does on a line.
+    Output(OutKind),
+    /// The undo tree of buffer `doc`. `seqs[line]` is the state a line stands for.
+    UndoTree { doc: usize, seqs: Vec<usize> },
+    /// A directory as editable text. `entries` is what was listed.
+    Oil { dir: PathBuf, entries: Vec<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutKind {
+    /// Lines like `path:line:col: text`.
+    Locations,
+    /// `git status --short` lines.
+    GitStatus,
+    /// `git branch` lines.
+    Branches,
+    Plain,
+}
+
 pub struct Document {
     pub text: Text,
+    pub kind: DocKind,
+    /// Edits are refused and `blocked` is set instead.
+    pub readonly: bool,
+    pub blocked: bool,
+    /// The Ex line that `r` runs again in an output buffer.
+    pub rerun: Option<String>,
     pub path: Option<PathBuf>,
     pub version: u64,
     pub final_newline: bool,
@@ -51,6 +80,10 @@ impl Document {
         }
         Self {
             text: Text::new(&s),
+            kind: DocKind::File,
+            readonly: false,
+            blocked: false,
+            rerun: None,
             path: None,
             version: 0,
             final_newline,
@@ -114,8 +147,34 @@ impl Document {
         self.tree.cur != self.saved || self.tx.as_ref().is_some_and(|t| !t.edits.is_empty())
     }
 
+    /// Replaces the whole text without an undo step. For buffers the editor fills itself.
+    pub fn fill(&mut self, s: &str) {
+        let s = s.strip_suffix('\n').unwrap_or(s);
+        self.text = Text::new(s);
+        self.final_newline = true;
+        self.tree = UndoTree::new();
+        self.tx = None;
+        self.saved = 0;
+        self.changes.clear();
+        self.version += 1;
+    }
+
+    /// Adds text at the end without an undo step. For buffers the editor fills itself.
+    pub fn append_raw(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let end = self.text.len_chars();
+        self.text.insert(end, s);
+        self.version += 1;
+    }
+
     /// Apply a replacement and record it in the open transaction.
     pub fn replace(&mut self, start: usize, end: usize, with: &str) {
+        if self.readonly {
+            self.blocked = true;
+            return;
+        }
         let end = end.min(self.text.len_chars());
         let start = start.min(end);
         if start == end && with.is_empty() {

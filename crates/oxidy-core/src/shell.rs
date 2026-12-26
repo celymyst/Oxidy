@@ -364,6 +364,19 @@ impl Editor {
                 w.doc -= 1;
             }
         }
+        // buffers that refer to others by number
+        self.qf_doc = match self.qf_doc {
+            Some(q) if q == i => None,
+            Some(q) if q > i => Some(q - 1),
+            other => other,
+        };
+        for d in &mut self.docs {
+            if let crate::doc::DocKind::UndoTree { doc, .. } = &mut d.kind {
+                if *doc > i {
+                    *doc -= 1;
+                }
+            }
+        }
         self.mode = Mode::Normal;
         self.insert = None;
         self.clamp_cursor();
@@ -580,6 +593,11 @@ impl Editor {
             }
         }
         let text = join(mode_text, &rec);
+        if text.is_empty() && self.mode == Mode::Normal {
+            if let Some((m, sev)) = self.diag_message_at_cursor() {
+                return Echo { text: format!("{}: {}", sev.label(), m), error: sev == crate::ide::Severity::Error, kind: EchoKind::Message };
+            }
+        }
         let kind = if text.is_empty() { EchoKind::Empty } else { EchoKind::Mode };
         Echo { text, error: false, kind }
     }
@@ -626,6 +644,8 @@ impl Editor {
             match (b, ev.key) {
                 (']', Key::Char('b')) => self.next_buffer(false),
                 ('[', Key::Char('b')) => self.next_buffer(true),
+                (']', Key::Char('q')) => self.next_location(false),
+                ('[', Key::Char('q')) => self.next_location(true),
                 (']', Key::Char('d')) => self.exec_ex("dnext"),
                 ('[', Key::Char('d')) => self.exec_ex("dprev"),
                 _ => {
@@ -654,6 +674,9 @@ impl Editor {
                     true
                 }
             };
+        }
+        if self.view_key(ev) {
+            return true;
         }
         match ev.key {
             Key::Char(' ') if !ev.mods.ctrl && !ev.mods.alt => {

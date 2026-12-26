@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub mod app;
 pub mod core;
 pub mod diagnostics;
+pub mod ide;
 pub mod input;
 pub mod keymap;
 pub mod lsp;

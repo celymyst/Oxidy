@@ -6,7 +6,7 @@
 use crossterm::style::{Color, ContentStyle, Stylize};
 use unicode_width::UnicodeWidthChar;
 
-use oxidy_core::{CandKind, CursorStyle, EchoKind, Mode, PaneStatus, Rect as CoreRect};
+use oxidy_core::{CandKind, CursorStyle, DocKind, EchoKind, Mode, OutKind, PaneStatus, Rect as CoreRect, Severity};
 
 use crate::core::editor::Editor;
 use crate::plugins::config::Config;
@@ -446,7 +446,14 @@ fn paint_pane(
             } else {
                 format!("{:>w$} ", number, w = gutter - 1)
             };
-            let style = if on_cursor_line { bold(LINE_NR_ON, row_bg) } else { st(LINE_NR, row_bg) };
+            let nr_color = match core.line_severity(core.window(win).doc, row) {
+                Some(Severity::Error) => RED,
+                Some(Severity::Warning) => AMBER,
+                Some(_) => TREE_DIR,
+                None if on_cursor_line => LINE_NR_ON,
+                None => LINE_NR,
+            };
+            let style = if on_cursor_line { bold(nr_color, row_bg) } else { st(nr_color, row_bg) };
             cv.put(rect.x, y, &label, style, text_x);
         }
 
@@ -455,7 +462,9 @@ fn paint_pane(
         let cells = layout_line(&line, tab);
 
         let mut colors = vec![fg; char_count];
-        if own_tokens {
+        if let Some(c) = view_colors(core.window_doc(win), &line, fg) {
+            colors = c;
+        } else if own_tokens {
             for token in editor.highlighter.highlight(&line, row) {
                 for k in 0..token.text.chars().count() {
                     if let Some(slot) = colors.get_mut(token.offset + k) {
@@ -555,12 +564,9 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
     let path_chip = (format!(" {}{} ", status.name, modified), st(TEXT_ON, BAR_ON));
     let branch = (if editor.branch.is_empty() { String::new() } else { format!(" {} ", editor.branch) }, st(TEXT_DIM, BAR));
 
-    let mut warn = String::new();
-    if editor.errors > 0 {
-        warn.push_str(&format!("E:{} ", editor.errors));
-    }
-    let warn_chip = (warn, st(RED, BAR));
-    let warnings = (if editor.warnings > 0 { format!("W:{} ", editor.warnings) } else { String::new() }, st(AMBER, BAR));
+    let (errors, warns) = core.diagnostic_counts();
+    let warn_chip = (if errors > 0 { format!("E:{errors} ") } else { String::new() }, st(RED, BAR));
+    let warnings = (if warns > 0 { format!("W:{warns} ") } else { String::new() }, st(AMBER, BAR));
     let lang = (format!(" {} ", status.language), st(TEXT_BAR, BAR));
     let enc = (
         format!(" {}{} ", status.encoding, if status.eol == "CRLF" { " crlf" } else { "" }),
@@ -609,6 +615,73 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
 }
 
 // ----- echo line -----
+
+/// Colors for a line of a buffer that is a view (compiler output, a diff, a
+/// directory). None for ordinary files.
+fn view_colors(doc: &oxidy_core::Document, line: &str, fg: Color) -> Option<Vec<Color>> {
+    let n = line.chars().count();
+    let all = |c: Color| Some(vec![c; n]);
+    let label = doc.label.as_deref().unwrap_or("");
+    match &doc.kind {
+        DocKind::File | DocKind::UndoTree { .. } => None,
+        DocKind::Oil { .. } => all(if line.trim_end().ends_with('/') { TREE_DIR } else { fg }),
+        DocKind::Output(OutKind::GitStatus) => {
+            let c = match line.get(..2) {
+                Some("##") => TEXT_DIM,
+                Some("??") => rgb(0x9C, 0xCB, 0x8A),
+                Some(x) if x.contains('D') => RED,
+                Some(x) if x.contains('A') => rgb(0x9C, 0xCB, 0x8A),
+                Some(_) => AMBER,
+                None => fg,
+            };
+            all(c)
+        }
+        DocKind::Output(OutKind::Branches) => all(if line.starts_with('*') { BLUE } else { fg }),
+        DocKind::Output(OutKind::Plain) if label == "*git diff*" => {
+            let c = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
+                TEXT_DIM
+            } else if line.starts_with("@@") {
+                BLUE
+            } else if line.starts_with('+') {
+                rgb(0x9C, 0xCB, 0x8A)
+            } else if line.starts_with('-') {
+                RED
+            } else {
+                fg
+            };
+            all(c)
+        }
+        DocKind::Output(_) => {
+            let t = line.trim_start();
+            let c = if line.starts_with("$ ") || line.starts_with('[') {
+                TEXT_DIM
+            } else if t.starts_with("error") {
+                RED
+            } else if t.starts_with("warning") {
+                AMBER
+            } else {
+                fg
+            };
+            let mut colors = vec![c; n];
+            // the `path:line:col` part of a location is a link
+            if c == fg || t.starts_with("-->") {
+                if let Some((path, row, col)) = oxidy_core::parse_location(line) {
+                    let start = line.find(path.as_str()).unwrap_or(0);
+                    let mut len = path.chars().count() + 1 + row.to_string().len();
+                    let rest = &line[line.find(path.as_str()).unwrap_or(0) + path.len()..];
+                    if rest.starts_with(&format!(":{row}:{col}")) {
+                        len += 1 + col.to_string().len();
+                    }
+                    let first = line[..start].chars().count();
+                    for slot in colors.iter_mut().skip(first).take(len) {
+                        *slot = TREE_DIR;
+                    }
+                }
+            }
+            Some(colors)
+        }
+    }
+}
 
 fn paint_echo(cv: &mut Canvas, editor: &Editor, y: usize) {
     let core = &editor.core;
