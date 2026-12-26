@@ -26,10 +26,14 @@ Press `Space` for the leader menu. It lists what each key does as you type.
 | Keys | What it does |
 | --- | --- |
 | `Ctrl-n` | Adds a cursor at the next whole-word match of the word under the cursor |
+| `Alt-n` | Adds a cursor at every whole-word match of the word under the cursor |
+| `:cursors pattern` | A cursor at the start of every match of the pattern (without a pattern, same as `Alt-n`) |
 | `Ctrl-Down`, `Ctrl-Up` (or `Alt-`) | Adds a cursor on the next or previous line |
 | `Esc` in Normal mode | Back to one cursor |
 
-A Normal-mode command runs once per cursor and is one undo step. In Insert mode, typing shows up at every cursor. Yank uses the main cursor only. Visual mode, undo, Ex commands and macros drop the extra cursors.
+A Normal-mode command runs once per cursor and is one undo step. In Insert mode, typing shows up at every cursor. `y` takes a piece from each cursor; the register holds them joined by newlines, and `p` with the same number of cursors puts each piece back at its own cursor (with another number of cursors, every cursor gets the whole text). `@a` runs the macro once per cursor.
+
+The extra cursors move with the text when something else edits it: undo and redo, Ex commands such as `:s`, a language server's edits. They are dropped when the whole text is replaced, in Visual mode, and by commands that make no sense at several places (`:e`, window commands, jumps).
 
 ## Language servers
 

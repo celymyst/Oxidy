@@ -9,6 +9,19 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
+/// A clipboard in memory.
+#[derive(Default)]
+struct Clip(std::cell::RefCell<Option<String>>);
+
+impl Clipboard for Clip {
+    fn get(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+    fn set(&self, text: &str) {
+        *self.0.borrow_mut() = Some(text.to_string());
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -35,6 +48,7 @@ enum Step {
     /// What the app does between keys: look at the disk, copy unsaved buffers.
     Tick,
     Flush,
+    Paste(String),
 }
 
 const NORMAL: &[&str] = &[
@@ -49,7 +63,12 @@ const NORMAL: &[&str] = &[
     "<PageDown>", "<C-w>", "<C-u>", "<C-h>", "<C-v>", "<C-g>", "<C-l>", "<C-c>", "<C-z>", "<C-k>", "<C-j>", "<C-m>", "<C-t>", "<C-p>",
     " ", "é", "日", "😀", "\t", "ab", "cd", "foo", "(", ")", "{", "}", "[", "]", "\"", "'", "<", ">", "/", "?", ":", ";", "!", "@", "#", "$", "%", "^",
     "&", "*", "-", "_", "+", "=", "|", "\\", "~", "`",
+    "<A-n>", "<C-Down>", "<C-Up>", "<A-n>cwX<Esc>", "<C-n>yiw", "<C-n>yiwp", "d/a<CR>", "d?e<CR>", "c/o<CR>x<Esc>", "y/a<CR>", ".", "2d/e<CR>",
+    "\"+yy", "\"+yiw", "\"+p", "\"*P", "\"+dd", "yis", "dis", "das", "cis", "cit", "vit", "vat", "d2it", "d2as", "'a", "`a", "ma",
 ];
+
+/// Text that arrives as one paste.
+const PASTES: &[&str] = &["x", "one\ntwo\n", "a\r\nb\r\n", "  indented\n    more", "日本語 😀", "\n", "", "{\n\tfoo\n}", "\u{0}\u{7f}"];
 
 const SEARCH: &[&str] = &[
     "/a<CR>", "/\\w\\+<CR>", "?e<CR>", "/[<CR>", "/\\(<CR>", "/\\v(a|b)+<CR>", "/^<CR>", "/$<CR>", "/\\n<CR>", "/.*<CR>", "/\\%V<CR>", "/\\zs<CR>",
@@ -57,7 +76,7 @@ const SEARCH: &[&str] = &[
 ];
 
 const EX: &[&str] = &[
-    ":s/a/b/g<CR>", ":%s/\\s\\+$//e<CR>", ":%s/\\(.\\)/\\1\\1/g<CR>", ":%s/$/!/<CR>", ":%s/^/> /<CR>", ":s/./\\r/g<CR>", ":%s/\\n//<CR>", ":%s/e/&&/g<CR>",
+    ":cursors \\w\\+<CR>", ":cursors a<CR>", ":cursors<CR>", ":set clipboard=unnamed<CR>", ":set clipboard=<CR>", ":s/a/b/g<CR>", ":%s/\\s\\+$//e<CR>", ":%s/\\(.\\)/\\1\\1/g<CR>", ":%s/$/!/<CR>", ":%s/^/> /<CR>", ":s/./\\r/g<CR>", ":%s/\\n//<CR>", ":%s/e/&&/g<CR>",
     ":s/\\v(\\w+) (\\w+)/\\2 \\1/<CR>", ":s//x/<CR>", ":%s/a*/-/g<CR>", ":%s/[/x/<CR>", ":g/e/d<CR>", ":g/a/normal Ax<CR>", ":v/a/d<CR>", ":g/^/m0<CR>",
     ":g/./t.<CR>", ":%normal Ax<CR>", ":%normal dd<CR>", ":1,3d<CR>", ":2,5>><CR>", ":1,$<<CR>", ":m0<CR>", ":m$<CR>", ":t.<CR>", ":t0<CR>", ":%j<CR>",
     ":1,2j!<CR>", ":sort<CR>", ":sort!<CR>", ":sort u<CR>", ":%d<CR>", ":%y<CR>", ":put<CR>", ":0put<CR>", ":$put<CR>", ":3<CR>", ":$<CR>", ":999<CR>",
@@ -132,7 +151,8 @@ fn gen_steps(rng: &mut Rng, root: &Path, files: &[(PathBuf, Vec<u8>)], with_exte
             55..=64 => Step::Keys(rng.pick(SEARCH).to_string()),
             65..=82 => Step::Keys(rng.pick(EX).to_string()),
             83..=88 => Step::Keys(rng.pick(&named).clone()),
-            89..=92 => Step::Tick,
+            89..=90 => Step::Tick,
+            91..=92 => Step::Paste(rng.pick(PASTES).to_string()),
             93..=94 => Step::Flush,
             _ if with_external => {
                 let (p, _) = rng.pick(files);
@@ -166,6 +186,7 @@ fn run(e: &mut Editor, step: &Step) {
             e.journal_tick();
         }
         Step::Flush => e.journal_flush(),
+        Step::Paste(t) => e.paste_text(t),
     }
 }
 
@@ -178,6 +199,7 @@ fn describe(steps: &[Step], upto: usize) -> String {
             Step::External(p, b) => format!("external {} {:?}", p.file_name().unwrap().to_string_lossy(), String::from_utf8_lossy(b)),
             Step::Tick => "tick".into(),
             Step::Flush => "flush".into(),
+            Step::Paste(t) => format!("paste {t:?}"),
         })
         .collect::<Vec<_>>()
         .join("\n  ")
@@ -256,6 +278,7 @@ fn run_sequence(base: &Path, steps: &[Step], with_external: bool) -> Option<Stri
     let _ = &files;
 
     let mut e = Editor::new();
+    e.set_clipboard(Box::new(Clip::default()));
     e.set_project_root(root.clone());
     e.set_area(24, 80);
     e.enable_journal(&state).unwrap();

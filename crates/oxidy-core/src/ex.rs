@@ -241,6 +241,7 @@ impl Editor {
             "cn" | "cnext" => self.next_location(false),
             "cp" | "cprev" | "cprevious" | "cN" => self.next_location(true),
             "recover" | "rec" => self.ex_recover(args),
+            "cursors" | "cur" => self.ex_cursors(args),
             // exists only in debug builds, so the panic guard can be tested end to end
             #[cfg(debug_assertions)]
             "debugpanic" => panic!("debugpanic was asked for"),

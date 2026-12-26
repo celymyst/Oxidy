@@ -121,6 +121,11 @@ pub struct Document {
     /// Lowercase and special marks as char indexes. Every change to the text moves them, so a
     /// mark stays on the text it was set on.
     pub marks: std::collections::HashMap<char, usize>,
+    /// Recent replacements as (version after, start, end, new length), so that positions held
+    /// elsewhere (extra cursors) can be moved along with later edits.
+    shifts: std::collections::VecDeque<(u64, usize, usize, usize)>,
+    /// Positions from versions older than this cannot be moved any more.
+    shift_floor: u64,
     tree: UndoTree,
     tx: Option<Tx>,
     /// While set, `commit_tx` leaves the transaction open so several commands make one undo step.
@@ -160,6 +165,8 @@ impl Document {
             hold: false,
             saved: 0,
             marks: std::collections::HashMap::new(),
+            shifts: std::collections::VecDeque::new(),
+            shift_floor: 0,
             changes: Vec::new(),
         }
     }
@@ -334,6 +341,32 @@ impl Document {
         self.changes.clear();
         self.marks.clear();
         self.version += 1;
+        self.shifts.clear();
+        self.shift_floor = self.version;
+    }
+
+    /// Where a position held at `version` is now. `None` when the text was replaced as a whole
+    /// or the edits since are no longer remembered.
+    pub fn map_since(&self, version: u64, mut idx: usize) -> Option<usize> {
+        if version < self.shift_floor {
+            return None;
+        }
+        for &(v, start, end, new_len) in &self.shifts {
+            if v <= version {
+                continue;
+            }
+            if start == end {
+                // text added at the cursor goes after it, so a cursor keeps its place
+                if idx > start {
+                    idx += new_len;
+                }
+            } else if idx >= end {
+                idx = idx - (end - start) + new_len;
+            } else if idx > start {
+                idx = start;
+            }
+        }
+        Some(idx)
     }
 
     /// Adds text at the end without an undo step. For buffers the editor fills itself.
@@ -431,8 +464,21 @@ impl Document {
         let removed = self.text.slice(start, end);
         self.text.remove(start, end);
         self.text.insert(start, with);
-        self.shift_marks(start, end, with.chars().count());
+        // only the part that really differs moves marks and cursors: a line rewritten with one
+        // word changed leaves everything else where it was
+        let new_len = with.chars().count();
+        let (old, new): (Vec<char>, Vec<char>) = (removed.chars().collect(), with.chars().collect());
+        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+        let (s0, e0, n0) = (start + prefix, end - suffix, new_len - prefix - suffix);
+        self.shift_marks(s0, e0, n0);
         self.version += 1;
+        self.shifts.push_back((self.version, s0, e0, n0));
+        if self.shifts.len() > 1024 {
+            if let Some((v, ..)) = self.shifts.pop_front() {
+                self.shift_floor = v;
+            }
+        }
         self.changes.push(TextChange {
             start: start_pos,
             old_end,

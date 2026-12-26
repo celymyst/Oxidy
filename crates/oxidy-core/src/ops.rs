@@ -429,8 +429,13 @@ impl Editor {
 
     fn op_yank(&mut self, region: Region, reg: Option<char>) {
         let r = self.region_reg(&region);
-        self.regs.yank(reg, r.clone());
-        self.clip_push(reg, &r);
+        if let Some(log) = &mut self.yank_log {
+            // a yank at several cursors: the caller joins the pieces and sets the register once
+            log.push(r);
+        } else {
+            self.regs.yank(reg, r.clone());
+            self.clip_push(reg, &r);
+        }
         let t = self.text();
         match region {
             Region::Chars { start, .. } => self.set_cur(start),

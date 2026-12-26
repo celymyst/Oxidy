@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use crate::cmd::*;
 use crate::editor::*;
 use crate::key::{Key, KeyEvent};
+use crate::register::{Reg, RegKind};
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -47,8 +48,30 @@ impl Editor {
             return;
         }
         let now = (self.active, self.w().doc, self.doc().version);
-        if self.extra_stamp != Some(now) {
+        let Some((win, doc, version)) = self.extra_stamp else {
             self.clear_cursors();
+            return;
+        };
+        if self.extra_stamp == Some(now) {
+            return;
+        }
+        if (win, doc) != (now.0, now.1) {
+            self.clear_cursors();
+            return;
+        }
+        // the text changed under them (undo, an Ex command, a reload): move them along with it
+        let d = self.doc();
+        let moved: Option<Vec<usize>> = self.w().extra.iter().map(|&p| d.map_since(version, p)).collect();
+        match moved {
+            Some(mut v) => {
+                v.sort_unstable();
+                v.dedup();
+                let primary = self.cursor();
+                v.retain(|&p| p != primary);
+                self.w_mut().extra = v;
+                self.stamp();
+            }
+            None => self.clear_cursors(),
         }
     }
 
@@ -162,7 +185,7 @@ impl Editor {
         }
         match cmd.kind {
             CmdKind::Move(_) => self.at_each(|e| e.exec(cmd)),
-            CmdKind::Op { op: Op::Yank, .. } => self.exec(cmd),
+            CmdKind::Op { op: Op::Yank, .. } => self.multi_yank(cmd),
             CmdKind::Op { target, .. } => {
                 if matches!(target, Target::Lines | Target::SelectionLines) {
                     self.one_per_line();
@@ -182,17 +205,69 @@ impl Editor {
                     self.one_per_line();
                     self.at_each(|e| e.exec(cmd));
                 }
-                Action::Replace(_) | Action::Paste { .. } | Action::ToggleCase | Action::Increment(_) | Action::Dot => {
+                Action::Paste { before, cursor_after } => {
+                    let n = cmd.count.unwrap_or(1).max(1);
+                    match self.multi_pieces(cmd.register) {
+                        // one piece per cursor, as yanked
+                        Some(pieces) => {
+                            let mut i = pieces.len();
+                            self.at_each(|e| {
+                                i -= 1;
+                                e.paste_value(pieces[i].clone(), before, cursor_after, n);
+                            });
+                        }
+                        None => self.at_each(|e| e.exec(cmd)),
+                    }
+                    self.after_multi_edit();
+                }
+                Action::Replace(_) | Action::ToggleCase | Action::Increment(_) | Action::Dot | Action::PlayMacro(_) => {
                     self.at_each(|e| e.exec(cmd));
                     self.after_multi_edit();
                 }
-                Action::Scroll(_) | Action::SetMark(_) | Action::StartSearch { .. } => self.exec(cmd),
+                Action::Undo
+                | Action::Redo
+                | Action::UndoTime(_)
+                | Action::Scroll(_)
+                | Action::SetMark(_)
+                | Action::StartSearch { .. }
+                | Action::StartEx
+                | Action::RecordMacro(_)
+                | Action::StopMacro => self.exec(cmd),
                 _ => {
                     self.clear_cursors();
                     self.exec(cmd);
                 }
             },
         }
+    }
+
+    /// Yank at every cursor. Each cursor's text is kept; the register holds them joined by
+    /// newlines, and `p` with as many cursors puts each piece back at its own cursor.
+    fn multi_yank(&mut self, cmd: Cmd) {
+        self.yank_log = Some(Vec::new());
+        self.at_each(|e| e.exec(cmd));
+        let mut pieces = self.yank_log.take().unwrap_or_default();
+        if pieces.is_empty() {
+            return;
+        }
+        // cursors are handled from the last to the first
+        pieces.reverse();
+        let lines = pieces.iter().all(|p| p.kind == RegKind::Line);
+        let text = pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+        let joined = Reg::new(text.clone(), if lines { RegKind::Line } else { RegKind::Char });
+        self.regs.yank(cmd.register, joined.clone());
+        self.clip_push(cmd.register, &joined);
+        self.multi_reg = Some(MultiReg { joined: text, pieces });
+        let n = self.cursor_count();
+        self.set_message(format!("yanked at {n} cursors"));
+    }
+
+    /// The pieces of the last multi-cursor yank, when `reg` still holds them and there are as
+    /// many cursors as pieces.
+    fn multi_pieces(&self, reg: Option<char>) -> Option<Vec<Reg>> {
+        let m = self.multi_reg.as_ref()?;
+        let r = self.get_register(reg)?;
+        (r.text == m.joined && m.pieces.len() == self.cursor_count()).then(|| m.pieces.clone())
     }
 
     /// A command that opened Insert mode gets no completion menu while there are several cursors.
@@ -212,6 +287,10 @@ impl Editor {
             }
             Key::Char('n') if ev.mods.ctrl => {
                 self.add_next_match();
+                true
+            }
+            Key::Char('n') if ev.mods.alt => {
+                self.select_all_matches();
                 true
             }
             Key::Down | Key::Up if ev.mods.ctrl || ev.mods.alt => {
@@ -275,6 +354,86 @@ impl Editor {
             i = (i + 1) % n;
         }
         self.error("No more matches");
+    }
+
+    /// Alt-n: every whole-word match of the word under the cursor gets a cursor, at the same
+    /// place inside the word. The cursor stays where it is.
+    pub(crate) fn select_all_matches(&mut self) {
+        let t = self.text();
+        let n = t.len_chars();
+        let chars: Vec<char> = t.slice(0, n).chars().collect();
+        let p = self.cursor();
+        if p >= n || !is_word(chars[p]) {
+            self.error("No word under the cursor");
+            return;
+        }
+        let mut s = p;
+        while s > 0 && is_word(chars[s - 1]) {
+            s -= 1;
+        }
+        let mut e = p;
+        while e < n && is_word(chars[e]) {
+            e += 1;
+        }
+        let (word, off) = (&chars[s..e], p - s);
+        let mut at = Vec::new();
+        let mut i = 0;
+        while i + word.len() <= n {
+            let end = i + word.len();
+            if chars[i..end] == *word && (i == 0 || !is_word(chars[i - 1])) && (end == n || !is_word(chars[end])) {
+                at.push(i + off);
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        self.set_cursors(at, p);
+    }
+
+    /// `:cursors pattern`: a cursor at the start of every match. The one nearest after the
+    /// cursor (or the last one) is the main cursor.
+    pub(crate) fn ex_cursors(&mut self, pat: &str) {
+        if pat.trim().is_empty() {
+            return self.select_all_matches();
+        }
+        if let Err(e) = self.search.set(pat, true, self.opts.ignorecase, self.opts.smartcase) {
+            return self.error(e);
+        }
+        let t = self.text();
+        let mut at = Vec::new();
+        for line in 0..t.line_count() {
+            let ls = t.line_start(line);
+            for (s, e) in self.search.matches_in_line(t, line) {
+                if e > s {
+                    at.push(ls + s);
+                }
+            }
+        }
+        let here = self.cursor();
+        self.set_cursors(at, here);
+    }
+
+    /// Puts a cursor on each of `at`. The main cursor is `keep` when it is one of them,
+    /// otherwise the first after it.
+    fn set_cursors(&mut self, mut at: Vec<usize>, keep: usize) {
+        at.sort_unstable();
+        at.dedup();
+        if at.is_empty() {
+            return self.error("No match");
+        }
+        if at.len() == 1 {
+            self.set_cur(at[0]);
+            self.update_want();
+            return self.set_message("only one match");
+        }
+        let main = if at.contains(&keep) { keep } else { at.iter().copied().find(|&p| p >= keep).unwrap_or(at[at.len() - 1]) };
+        at.retain(|&p| p != main);
+        self.set_cur(main);
+        self.update_want();
+        self.w_mut().extra = at;
+        self.stamp();
+        let n = self.cursor_count();
+        self.set_message(format!("{n} cursors"));
     }
 
     /// Ctrl-Down and Ctrl-Up: a cursor on the next or previous line, in the same column.

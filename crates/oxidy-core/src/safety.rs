@@ -113,6 +113,7 @@ impl Editor {
     /// Edits in progress are closed so undo stays consistent, and the pending
     /// command, mode and extra cursors are dropped. The text is left as it is.
     pub fn reset_after_panic(&mut self) {
+        self.yank_log = None;
         for d in &mut self.docs {
             d.hold = false;
             d.commit_tx(0);

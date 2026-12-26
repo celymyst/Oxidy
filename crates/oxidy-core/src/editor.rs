@@ -40,6 +40,13 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// What each cursor yanked at once, and the text that the register holds for it.
+#[derive(Clone, Debug)]
+pub(crate) struct MultiReg {
+    pub joined: String,
+    pub pieces: Vec<Reg>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub tab_width: usize,
@@ -168,6 +175,9 @@ pub struct Editor {
     pub(crate) marks: HashMap<char, Pos>,
     pub(crate) dot: Option<DotRec>,
     pub(crate) replaying: bool,
+    /// While a multi-cursor yank runs, what each cursor yanked.
+    pub(crate) yank_log: Option<Vec<Reg>>,
+    pub(crate) multi_reg: Option<MultiReg>,
     clipboard: Option<Box<dyn crate::register::Clipboard>>,
     /// What this editor last put on the clipboard, with the register it came from.
     clip_pushed: Option<(String, Reg)>,
@@ -268,6 +278,8 @@ impl Editor {
             marks: HashMap::new(),
             dot: None,
             replaying: false,
+            yank_log: None,
+            multi_reg: None,
             clipboard: None,
             clip_pushed: None,
             search_op: None,
@@ -580,6 +592,7 @@ impl Editor {
     }
 
     fn after_key(&mut self) {
+        self.check_extras();
         let doc = self.w().doc;
         if std::mem::take(&mut self.docs[doc].blocked) {
             self.error("E21: Cannot make changes, this buffer is read-only");
