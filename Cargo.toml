@@ -1,9 +1,14 @@
+[workspace]
+members = [".", "crates/oxidy-core"]
+resolver = "3"
+
 [package]
 name = "oxidy"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+oxidy-core = { path = "crates/oxidy-core" }
 crossterm = "0.29.0"
 dirs = "6.0.0"
 notify = "8.2.0"

@@ -1,0 +1,441 @@
+//! Ex command line: ranges, `:s`, `:w`, `:q`, `:g`, `:normal` and friends.
+
+use crate::cmd::*;
+use crate::editor::*;
+use crate::register::{Reg, RegKind};
+use crate::search::{self, translate};
+use crate::textobj::Region;
+use regex::{Captures, RegexBuilder};
+
+/// Split at the first unescaped delimiter. `\<delim>` becomes the bare delimiter.
+fn split_delim(s: &str, delim: char) -> (String, &str) {
+    let mut head = String::new();
+    let mut it = s.char_indices();
+    while let Some((i, c)) = it.next() {
+        if c == '\\' {
+            if let Some((_, n)) = it.next() {
+                if n == delim {
+                    head.push(n);
+                } else {
+                    head.push('\\');
+                    head.push(n);
+                }
+            }
+        } else if c == delim {
+            return (head, &s[i + c.len_utf8()..]);
+        } else {
+            head.push(c);
+        }
+    }
+    (head, "")
+}
+
+fn expand(rep: &str, caps: &Captures) -> String {
+    let mut out = String::new();
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '&' => out.push_str(caps.get(0).map(|m| m.as_str()).unwrap_or("")),
+            '\\' => match it.next() {
+                Some(d @ '0'..='9') => {
+                    let i = d as usize - '0' as usize;
+                    out.push_str(caps.get(i).map(|m| m.as_str()).unwrap_or(""));
+                }
+                Some('n') | Some('r') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+impl Editor {
+    fn parse_addr<'a>(&self, s: &'a str) -> Result<Option<(usize, &'a str)>, String> {
+        let s = s.trim_start();
+        let t = self.text();
+        let last = t.line_count() - 1;
+        let cur = t.line_of(self.cursor());
+        let mut rest = s;
+        let mut base = match s.chars().next() {
+            Some('.') => {
+                rest = &s[1..];
+                cur as isize
+            }
+            Some('$') => {
+                rest = &s[1..];
+                last as isize
+            }
+            Some('\'') => {
+                let m = s.chars().nth(1).ok_or("E20: Mark not set")?;
+                let p = self.marks.get(&m).ok_or("E20: Mark not set")?;
+                rest = &s[1 + m.len_utf8()..];
+                p.line as isize
+            }
+            Some(c) if c.is_ascii_digit() => {
+                let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+                rest = &s[end..];
+                s[..end].parse::<isize>().map_err(|_| "E16: Invalid range")? - 1
+            }
+            Some('+') | Some('-') => cur as isize,
+            _ => return Ok(None),
+        };
+        loop {
+            let r = rest.trim_start();
+            let sign = match r.chars().next() {
+                Some('+') => 1,
+                Some('-') => -1,
+                _ => break,
+            };
+            let digits_end = r[1..].find(|c: char| !c.is_ascii_digit()).map(|i| i + 1).unwrap_or(r.len());
+            let n: isize = if digits_end == 1 { 1 } else { r[1..digits_end].parse().map_err(|_| "E16: Invalid range")? };
+            base += sign * n;
+            rest = &r[digits_end..];
+        }
+        Ok(Some((base.clamp(0, last as isize) as usize, rest)))
+    }
+
+    pub(crate) fn run_ex(&mut self, input: &str) {
+        let line = input.trim().trim_start_matches(':').trim_start();
+        if line.is_empty() {
+            return;
+        }
+        self.last_ex = line.to_string();
+        let last_line = self.text().line_count() - 1;
+        let cur_line = self.text().line_of(self.cursor());
+        let mut rest = line;
+        let mut range: Option<(usize, usize)> = None;
+        if let Some(r) = rest.strip_prefix('%') {
+            range = Some((0, last_line));
+            rest = r;
+        } else {
+            match self.parse_addr(rest) {
+                Err(e) => return self.error(e),
+                Ok(Some((a, r))) => {
+                    rest = r;
+                    if let Some(r2) = rest.strip_prefix(',') {
+                        match self.parse_addr(r2) {
+                            Err(e) => return self.error(e),
+                            Ok(Some((b, r3))) => {
+                                range = Some((a, b));
+                                rest = r3;
+                            }
+                            Ok(None) => {
+                                range = Some((a, cur_line));
+                                rest = r2;
+                            }
+                        }
+                    } else {
+                        range = Some((a, a));
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        if let Some((a, b)) = range {
+            if a > b {
+                range = Some((b, a));
+            }
+        }
+        let rest = rest.trim_start();
+        let name_end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        let (name, args) = rest.split_at(name_end);
+        let (bang, args) = match args.strip_prefix('!') {
+            Some(a) => (true, a),
+            None => (false, args),
+        };
+        let args = args.trim_start();
+        let (first, last) = range.unwrap_or((cur_line, cur_line));
+        match name {
+            "" => {
+                if args.starts_with('>') || args.starts_with('<') {
+                    let indent = args.starts_with('>');
+                    let n = args.chars().take_while(|c| *c == args.chars().next().unwrap()).count();
+                    self.begin_ex_lines(first, last);
+                    for l in first..=last.min(self.text().line_count() - 1) {
+                        self.shift_line(l, indent, n);
+                    }
+                    let idx = self.text().first_non_blank(last.min(self.text().line_count() - 1));
+                    self.set_cur(idx);
+                } else if range.is_some() {
+                    let idx = self.text().first_non_blank(last);
+                    self.set_mark('\'', self.cursor());
+                    self.set_cur(idx);
+                    self.update_want();
+                }
+            }
+            "w" | "write" | "up" | "update" => self.ex_write(args, false, bang),
+            "wq" | "x" | "xit" | "exit" => self.ex_write(args, true, bang),
+            "q" | "quit" | "clo" | "close" => self.ex_quit(bang),
+            "qa" | "qall" | "quita" | "quitall" => {
+                if !bang && self.docs.iter().any(|d| d.is_modified()) {
+                    self.error("E37: No write since last change (add ! to override)");
+                } else {
+                    self.effects.push_back(Effect::Quit { force: true });
+                }
+            }
+            "wa" | "wall" | "wqa" | "wqall" | "xa" | "xall" => {
+                let mut ok = true;
+                for i in 0..self.docs.len() {
+                    if self.docs[i].path.is_some() && self.docs[i].is_modified() {
+                        match self.docs[i].save() {
+                            Ok(()) => self.effects.push_back(Effect::Saved(i)),
+                            Err(e) => {
+                                ok = false;
+                                self.error(format!("E212: Can't write: {e}"));
+                            }
+                        }
+                    }
+                }
+                if ok && name != "wa" && name != "wall" {
+                    self.effects.push_back(Effect::Quit { force: true });
+                }
+            }
+            "e" | "edit" => {
+                if args.is_empty() {
+                    if let Some(p) = self.doc().path.clone() {
+                        self.effects.push_back(Effect::Open(p.to_string_lossy().to_string()));
+                    }
+                } else {
+                    self.effects.push_back(Effect::Open(args.to_string()));
+                }
+            }
+            "noh" | "nohl" | "nohlsearch" => self.search.highlight = false,
+            "s" | "su" | "substitute" => self.ex_substitute(first, last, args),
+            "d" | "de" | "delete" => {
+                let reg = args.chars().next().filter(|c| !c.is_ascii_digit());
+                self.begin_ex_lines(first, last);
+                self.apply_op(Op::Delete, Region::Lines { first, last }, reg, 1);
+            }
+            "y" | "ya" | "yank" => {
+                let reg = args.chars().next();
+                self.apply_op(Op::Yank, Region::Lines { first, last }, reg, 1);
+            }
+            "j" | "join" => {
+                self.set_cursor_pos(crate::text::Pos::new(first, 0));
+                let last = if first == last { first + 1 } else { last };
+                for _ in first..last {
+                    let le = self.text().line_end(first);
+                    let ns = self.text().line_start(first + 1);
+                    if first + 1 >= self.text().line_count() {
+                        break;
+                    }
+                    let next = self.text().line_string(first + 1);
+                    let trimmed = next.trim_start();
+                    let skip = next.chars().count() - trimmed.chars().count();
+                    let cur = self.text().line_string(first);
+                    let sep = if !trimmed.is_empty() && !cur.is_empty() && !cur.ends_with(' ') { " " } else { "" };
+                    self.edit(le, ns + skip, sep);
+                }
+            }
+            "u" | "undo" => {
+                if let Some(c) = self.doc_mut().undo() {
+                    self.set_cur(c);
+                }
+            }
+            "red" | "redo" => {
+                if let Some(c) = self.doc_mut().redo() {
+                    self.set_cur(c);
+                }
+            }
+            "set" | "se" => self.ex_set(args),
+            "g" | "global" | "v" | "vglobal" => {
+                let invert = bang || name.starts_with('v');
+                let (a, b) = range.unwrap_or((0, last_line));
+                self.ex_global(a, b, args, invert);
+            }
+            "norm" | "normal" => {
+                let keys = args.to_string();
+                for l in first..=last {
+                    if l >= self.text().line_count() {
+                        break;
+                    }
+                    self.set_cursor_pos(crate::text::Pos::new(l, 0));
+                    self.feed_keys(&keys);
+                    if self.mode != Mode::Normal {
+                        self.feed_key(crate::key::KeyEvent::new(crate::key::Key::Esc));
+                    }
+                }
+            }
+            _ => self.effects.push_back(Effect::Ex(line.to_string())),
+        }
+    }
+
+    fn begin_ex_lines(&mut self, first: usize, _last: usize) {
+        let idx = self.text().line_start(first);
+        self.set_cur(idx);
+    }
+
+    fn ex_write(&mut self, args: &str, quit: bool, bang: bool) {
+        let di = self.w().doc;
+        let result = if args.is_empty() { self.docs[di].save() } else { self.docs[di].save_as(args) };
+        match result {
+            Ok(()) => {
+                let d = &self.docs[di];
+                let lines = d.text.line_count();
+                let bytes = d.to_file_string().len();
+                let msg = format!("\"{}\" {}L, {}B written", d.name(), lines, bytes);
+                self.set_message(msg);
+                self.effects.push_back(Effect::Saved(di));
+                if quit {
+                    self.effects.push_back(Effect::Quit { force: bang });
+                }
+            }
+            Err(e) => self.error(format!("E212: Can't open file for writing: {e}")),
+        }
+    }
+
+    fn ex_quit(&mut self, bang: bool) {
+        if !bang && self.doc().is_modified() {
+            self.error("E37: No write since last change (add ! to override)");
+        } else {
+            self.effects.push_back(Effect::Quit { force: bang });
+        }
+    }
+
+    fn ex_set(&mut self, args: &str) {
+        for opt in args.split_whitespace() {
+            let (name, val) = match opt.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (opt, None),
+            };
+            let num = val.and_then(|v| v.parse::<usize>().ok());
+            let (neg, name) = match name.strip_prefix("no") {
+                Some(n) if !matches!(name, "number" | "nu") => (true, n),
+                _ => (false, name),
+            };
+            let o = &mut self.opts;
+            match (name, num) {
+                ("tabstop" | "ts", Some(n)) => o.tab_width = n.max(1),
+                ("shiftwidth" | "sw", Some(n)) => o.shift_width = n.max(1),
+                ("scrolloff" | "so", Some(n)) => o.scrolloff = n,
+                ("expandtab" | "et", None) => o.expand_tab = !neg,
+                ("ignorecase" | "ic", None) => o.ignorecase = !neg,
+                ("smartcase" | "scs", None) => o.smartcase = !neg,
+                ("autoindent" | "ai", None) => o.autoindent = !neg,
+                ("wrapscan" | "ws", None) => o.wrapscan = !neg,
+                ("hlsearch" | "hls", None) => self.search.highlight = !neg,
+                _ => {
+                    self.effects.push_back(Effect::Ex(format!("set {opt}")));
+                }
+            }
+        }
+    }
+
+    fn ex_substitute(&mut self, first: usize, last: usize, args: &str) {
+        let Some(delim) = args.chars().next() else {
+            return self.error("E35: No previous regular expression");
+        };
+        if delim.is_alphanumeric() || delim == ' ' || delim == '\\' || delim == '"' || delim == '|' {
+            return self.error("E146: Regular expressions can't be delimited by letters");
+        }
+        let body = &args[delim.len_utf8()..];
+        let (pat, rest) = split_delim(body, delim);
+        let (rep, flags) = split_delim(rest, delim);
+        let pat = if pat.is_empty() { self.search.pattern.clone() } else { pat };
+        if pat.is_empty() {
+            return self.error("E35: No previous regular expression");
+        }
+        let global = flags.contains('g');
+        let mut ci = self.opts.ignorecase && !(self.opts.smartcase && pat.chars().any(|c| c.is_uppercase()));
+        if flags.contains('i') {
+            ci = true;
+        }
+        if flags.contains('I') {
+            ci = false;
+        }
+        let re = match RegexBuilder::new(&translate(&pat)).case_insensitive(ci).build() {
+            Ok(r) => r,
+            Err(e) => return self.error(format!("E486: Invalid pattern: {e}")),
+        };
+        let ic = self.opts.ignorecase;
+        let scs = self.opts.smartcase;
+        let _ = self.search.set(&pat, true, ic, scs);
+        let (mut total, mut changed_lines) = (0usize, 0usize);
+        let mut last_changed = None;
+        for line in (first..=last.min(self.text().line_count() - 1)).rev() {
+            let t = self.text();
+            let s = t.line_string(line);
+            let (ls, len) = (t.line_start(line), t.line_len(line));
+            let mut out = String::new();
+            let mut at = 0;
+            let mut n = 0;
+            for caps in re.captures_iter(&s) {
+                let m = caps.get(0).unwrap();
+                out.push_str(&s[at..m.start()]);
+                out.push_str(&expand(&rep, &caps));
+                at = m.end();
+                n += 1;
+                if !global {
+                    break;
+                }
+            }
+            if n > 0 {
+                out.push_str(&s[at..]);
+                total += n;
+                changed_lines += 1;
+                if last_changed.is_none() {
+                    last_changed = Some(line);
+                }
+                if flags.contains('n') {
+                    continue;
+                }
+                self.edit(ls, ls + len, &out);
+            }
+        }
+        match last_changed {
+            Some(l) => {
+                if !flags.contains('n') {
+                    let idx = self.text().first_non_blank(l);
+                    self.set_cur(idx);
+                }
+                let plural = |n: usize, w: &str| if n == 1 { format!("{n} {w}") } else { format!("{n} {w}s") };
+                self.set_message(format!("{} on {}", plural(total, "substitution"), plural(changed_lines, "line")));
+            }
+            None => self.error(format!("E486: Pattern not found: {pat}")),
+        }
+    }
+
+    fn ex_global(&mut self, first: usize, last: usize, args: &str, invert: bool) {
+        let Some(delim) = args.chars().next() else { return };
+        let (pat, cmd) = split_delim(&args[delim.len_utf8()..], delim);
+        let cmd = if cmd.trim().is_empty() { "p".to_string() } else { cmd.to_string() };
+        let ic = self.opts.ignorecase;
+        let scs = self.opts.smartcase;
+        let re = match search::build(&pat, ic, scs) {
+            Ok(r) => r,
+            Err(e) => return self.error(e),
+        };
+        let mut lines: Vec<usize> = (first..=last.min(self.text().line_count() - 1))
+            .filter(|l| re.is_match(&self.text().line_string(*l)) != invert)
+            .collect();
+        if lines.is_empty() {
+            return self.error(format!("E486: Pattern not found: {pat}"));
+        }
+        let _ = self.search.set(&pat, true, ic, scs);
+        for i in 0..lines.len() {
+            let line = lines[i];
+            if line >= self.text().line_count() {
+                break;
+            }
+            let before = self.text().line_count() as isize;
+            self.set_cursor_pos(crate::text::Pos::new(line, 0));
+            if cmd.trim() != "p" {
+                self.run_ex(&cmd);
+            }
+            let delta = self.text().line_count() as isize - before;
+            if delta != 0 {
+                for l in lines.iter_mut().skip(i + 1) {
+                    if *l > line {
+                        *l = (*l as isize + delta).max(0) as usize;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: Reg, _: RegKind) {}
