@@ -81,7 +81,7 @@ impl Editor {
     }
 
     /// Runs `f` with each cursor in turn as the window's cursor.
-    fn at_each(&mut self, mut f: impl FnMut(&mut Editor)) {
+    pub(crate) fn at_each(&mut self, mut f: impl FnMut(&mut Editor)) {
         let extras = std::mem::take(&mut self.w_mut().extra);
         let mut all: Vec<(usize, bool)> = extras.into_iter().map(|p| (p, false)).collect();
         all.push((self.cursor(), true));

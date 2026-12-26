@@ -1,4 +1,8 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use oxidy_core::{CmdlineKind, KeyEvent, Mode};
 use crossterm::style::Color;
@@ -36,6 +40,7 @@ struct Applied {
     tab_size: Option<usize>,
     number: Option<bool>,
     relative_numbers: Option<bool>,
+    clipboard: Option<bool>,
 }
 
 pub struct App {
@@ -62,6 +67,20 @@ pub struct App {
     config_generation: u64,
     /// The language servers the running ones were started from.
     applied_lsps: std::collections::HashMap<String, crate::plugins::lsp::LspConfig>,
+
+    /// SIGTERM, SIGHUP and SIGINT set these; the main loop looks at them.
+    signals: Vec<(i32, Arc<AtomicBool>)>,
+    /// What the process exits with, and what to say on the way out.
+    pub exit_code: i32,
+    pub farewell: Option<String>,
+    /// When recent panics were caught.
+    panics: Vec<Instant>,
+    /// Set when the editor must end after the current step.
+    stop: bool,
+    /// Since when reading input has been failing, as it does when the terminal is gone.
+    input_failing_since: Option<Instant>,
+    /// When closing the window was refused because of unsaved buffers.
+    close_asked: Option<Instant>,
 }
 
 /// Turns a key from the terminal or window into the engine's key type.
@@ -102,8 +121,29 @@ impl App {
         editor.core.tree.visible = found;
         editor.refresh_branch();
 
+        if let Some(clip) = crate::clipboard::SystemClipboard::detect() {
+            editor.core.set_clipboard(Box::new(clip));
+        }
+
         plugins.load_config();
         plugins.start_watcher().unwrap();
+
+        // unsaved buffers are copied to the state directory while the editor runs
+        let journal_note = match crate::guard::state_dir() {
+            Some(dir) => editor.core.enable_journal(&dir.join("recovery")).err().map(|e| format!("recovery is off: {e}")),
+            None => Some("recovery is off: there is no state directory".to_string()),
+        };
+        if let Some(note) = journal_note {
+            editor.core.report_error(note);
+        }
+
+        let mut signals = Vec::new();
+        for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP, signal_hook::consts::SIGINT] {
+            let flag = Arc::new(AtomicBool::new(false));
+            if signal_hook::flag::register(sig, flag.clone()).is_ok() {
+                signals.push((sig, flag));
+            }
+        }
 
         Self {
             size,
@@ -121,6 +161,13 @@ impl App {
             applied: Applied::default(),
             config_generation: u64::MAX,
             applied_lsps: std::collections::HashMap::new(),
+            signals,
+            exit_code: 0,
+            farewell: None,
+            panics: Vec::new(),
+            stop: false,
+            input_failing_since: None,
+            close_asked: None,
         }
     }
 
@@ -135,8 +182,101 @@ impl App {
     pub fn run(&mut self) {
         self.register_commands();
         loop {
-            if !self.step() { break }
+            if !self.step_guarded() { break }
         }
+    }
+
+    /// `step`, with a panic turned into a message instead of the end of the program.
+    pub fn step_guarded(&mut self) -> bool {
+        let ran = self.guarded(|app| app.step());
+        ran.unwrap_or(true) && !self.stop
+    }
+
+    /// Runs `f`. If it panics, the unsaved buffers are copied first, the editor goes back to
+    /// a known state, and the user sees what happened. Three panics within a few seconds
+    /// mean the same thing keeps failing, so the editor ends with everything saved to recovery.
+    pub fn guarded<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        crate::guard::GUARDED.store(true, Ordering::SeqCst);
+        let result = catch_unwind(AssertUnwindSafe(|| f(self)));
+        crate::guard::GUARDED.store(false, Ordering::SeqCst);
+        match result {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.after_panic();
+                None
+            }
+        }
+    }
+
+    fn after_panic(&mut self) {
+        let what = crate::guard::take_last_panic().unwrap_or_else(|| "unknown panic".to_string());
+        // The text is what matters, and a copy of it must not wait for anything else to work.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.editor.core.journal_flush()));
+        let _ = catch_unwind(AssertUnwindSafe(|| self.editor.core.reset_after_panic()));
+        // repaint everything, in case the frame was half written
+        let size = self.size.clone();
+        let _ = catch_unwind(AssertUnwindSafe(|| self.renderer.resize(size)));
+
+        let now = Instant::now();
+        self.panics.retain(|t| now.duration_since(*t) < Duration::from_secs(5));
+        self.panics.push(now);
+        if self.panics.len() >= 3 {
+            self.stop = true;
+            self.exit_code = 70;
+            let log = crate::guard::crash_log().map(|p| format!(" Details are in {}.", p.display())).unwrap_or_default();
+            self.farewell = Some(format!("Oxidy stopped after repeated internal errors: {what}.{log} Unsaved buffers were copied; start Oxidy and use :recover."));
+        } else {
+            self.editor.core.report_error(format!("internal error: {what} (unsaved buffers are copied for :recover)"));
+        }
+    }
+
+    /// Looks for SIGTERM, SIGHUP or SIGINT. True when one arrived and the editor has stopped.
+    pub fn poll_signal(&mut self) -> bool {
+        let Some(sig) = self.pending_signal() else { return false };
+        let name = match sig {
+            signal_hook::consts::SIGHUP => "the terminal was closed",
+            signal_hook::consts::SIGINT => "interrupted",
+            _ => "told to stop",
+        };
+        self.emergency_stop(128 + sig, name);
+        true
+    }
+
+    /// The signal that arrived since the last look, if any.
+    fn pending_signal(&self) -> Option<i32> {
+        self.signals.iter().find(|(_, f)| f.load(Ordering::Relaxed)).map(|(s, _)| *s)
+    }
+
+    /// Ends the editor without asking anyone: the terminal is gone or the process was told to stop.
+    /// Unsaved buffers are copied and stay for `:recover`.
+    fn emergency_stop(&mut self, code: i32, why: &str) {
+        self.editor.core.journal_flush();
+        self.assist.shutdown();
+        self.exit_code = code;
+        self.farewell = Some(format!("Oxidy ended: {why}. Unsaved buffers were copied; start Oxidy and use :recover."));
+        self.stop = true;
+    }
+
+    /// The window's close button. False when there are unsaved buffers and the user has not
+    /// asked twice: the first request only says what would be lost. The copies for `:recover`
+    /// are up to date in both cases.
+    pub fn request_close(&mut self) -> bool {
+        let unsaved: Vec<String> = self.editor.core.docs.iter().filter(|d| d.needs_journal()).map(|d| d.name()).collect();
+        if unsaved.is_empty() {
+            self.editor.core.journal_close();
+            self.assist.shutdown();
+            return true;
+        }
+        let now = Instant::now();
+        if self.close_asked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(5)) {
+            self.editor.core.journal_flush();
+            self.assist.shutdown();
+            return true;
+        }
+        self.close_asked = Some(now);
+        self.editor.core.journal_flush();
+        self.editor.core.report_error(format!("{} unsaved. Close again to quit, :recover keeps them", unsaved.join(", ")));
+        false
     }
 
     /// Takes in what servers and running commands have produced since the last frame.
@@ -145,12 +285,31 @@ impl App {
         let c = self.poll_plugin_events();
         let a = self.assist.sync(&mut self.editor, &self.config);
         let b = self.ide.poll(&mut self.editor);
-        a || b || c
+        let d = self.safety_tick();
+        a || b || c || d
+    }
+
+    /// Copies unsaved buffers when it is time, and looks for files that changed on disk.
+    fn safety_tick(&mut self) -> bool {
+        self.editor.core.journal_tick();
+        let changes = self.editor.core.check_disk();
+        for path in &changes.reloaded {
+            self.editor.syntax.forget(&path.to_string_lossy());
+        }
+        changes.notified || !changes.reloaded.is_empty()
     }
 
     /// One pass of the main loop. Returns false when the editor should exit.
     pub fn step(&mut self) -> bool {
+        crate::guard::beat();
+        if self.poll_signal() {
+            return false;
+        }
         self.handle_input_event();
+        if self.input_failing_since.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.emergency_stop(129, "the terminal stopped answering");
+            return false;
+        }
 
         self.poll_plugin_events();
         self.run_host_requests();
@@ -159,6 +318,8 @@ impl App {
         while let Ok(event) = self.event_receiver.try_recv() {
             match event {
                 EditorEvent::QuitRequested => {
+                    // buffers still unsaved at this point were discarded on purpose (:q!)
+                    self.editor.core.journal_close();
                     self.assist.shutdown();
                     return false;
                 }
@@ -178,11 +339,15 @@ impl App {
 
     pub fn handle_input(&mut self, input: InputEvent) {
         match input {
+            InputEvent::Key { key, modifiers } if modifiers.super_key && !modifiers.ctrl && !modifiers.alt => {
+                self.system_shortcut(key);
+            }
             InputEvent::Key { key, modifiers } => {
                 if let Some(event) = to_core_key(key, modifiers) {
                     self.editor.feed_key(event);
                 }
             }
+            InputEvent::Paste(text) => self.editor.core.paste_text(&text),
             InputEvent::Scroll(direction) => {
                 let lines = match direction {
                     Direction::Down => 3,
@@ -200,10 +365,35 @@ impl App {
         }
     }
 
+    /// Cmd+V pastes, Cmd+C and Cmd+X copy and cut the selection. Other Cmd keys belong to the system.
+    fn system_shortcut(&mut self, key: Key) {
+        let core = &mut self.editor.core;
+        match key {
+            Key::Char('v') => {
+                if let Some(text) = core.clipboard_text() {
+                    core.paste_text(&text);
+                }
+            }
+            Key::Char('c') if matches!(core.mode, oxidy_core::Mode::Visual(_)) => core.feed_keys("\"+y"),
+            Key::Char('x') if matches!(core.mode, oxidy_core::Mode::Visual(_)) => core.feed_keys("\"+d"),
+            _ => {}
+        }
+    }
+
     fn handle_input_event(&mut self) {
         let input = match self.input.poll() {
-            Ok(Some(ev)) => ev,
-            _ => return,
+            Ok(Some(ev)) => {
+                self.input_failing_since = None;
+                ev
+            }
+            Ok(None) => {
+                self.input_failing_since = None;
+                return;
+            }
+            Err(_) => {
+                self.input_failing_since.get_or_insert_with(Instant::now);
+                return;
+            }
         };
 
         self.handle_input(input);
@@ -283,6 +473,10 @@ impl App {
         if o.relative_numbers != self.applied.relative_numbers {
             self.applied.relative_numbers = o.relative_numbers;
             self.editor.core.opts.relative_number = o.relative_numbers.unwrap_or(defaults.relative_number);
+        }
+        if o.clipboard != self.applied.clipboard {
+            self.applied.clipboard = o.clipboard;
+            self.editor.core.opts.clipboard = o.clipboard.unwrap_or(defaults.clipboard);
         }
         // running servers were started from the old commands
         if self.config.lsps != self.applied_lsps {

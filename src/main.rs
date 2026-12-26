@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 pub mod app;
 pub mod assist;
+pub mod clipboard;
 pub mod core;
 pub mod diagnostics;
+pub mod guard;
 pub mod ide;
 pub mod input;
 pub mod keymap;
@@ -75,6 +77,15 @@ fn open_all(app: &mut App, file_paths: &[String], dir: Option<&str>) {
             app.editor.core.switch_buffer(0);
         }
     }
+    app.editor.core.announce_recoverable();
+}
+
+/// Ends the process after a signal or repeated internal errors. Unsaved buffers are already copied.
+fn gui_exit(app: &mut App) -> ! {
+    if let Some(text) = app.farewell.take() {
+        guard::say(&text);
+    }
+    std::process::exit(app.exit_code);
 }
 
 fn gui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
@@ -114,7 +125,13 @@ fn gui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
                 winit::event::Event::WindowEvent {
                     event: winit::event::WindowEvent::CloseRequested,
                     ..
-                } => elwt.exit(),
+                } => {
+                    if app.request_close() {
+                        elwt.exit();
+                    } else {
+                        window.request_redraw();
+                    }
+                }
                 winit::event::Event::WindowEvent {
                     event: winit::event::WindowEvent::Resized(new_size),
                     ..
@@ -145,7 +162,10 @@ fn gui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
                 }
                 // Servers and running commands answer without any key press, so look every 50 ms.
                 winit::event::Event::AboutToWait => {
-                    if app.poll_async() {
+                    if app.poll_signal() {
+                        gui_exit(&mut app);
+                    }
+                    if app.guarded(|a| a.poll_async()).unwrap_or(true) {
                         window.request_redraw();
                     }
                     elwt.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
@@ -156,7 +176,10 @@ fn gui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
                     event: winit::event::WindowEvent::RedrawRequested,
                     ..
                 } => {
-                    if !app.step() {
+                    if !app.step_guarded() {
+                        if app.exit_code != 0 {
+                            gui_exit(&mut app);
+                        }
                         elwt.exit();
                     }
                 }
@@ -323,11 +346,25 @@ fn tui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
     let input = Box::new(CrosstermInput::new());
 
     let renderer = Box::new(CrossTermRenderer::new(size.clone()));
+    TUI_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    guard::start_terminal_watchdog(input::crossterm_input::terminal_gone);
 
     let mut app = App::new(size, renderer, input);
 
     open_all(&mut app, &file_paths, dir.as_deref());
     app.run();
+
+    let code = app.exit_code;
+    let farewell = app.farewell.take();
+    // dropping the app gives the terminal back before anything is printed
+    drop(app);
+    TUI_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    if let Some(text) = farewell {
+        guard::say(&text);
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
 
     Ok(())
 }
@@ -372,39 +409,29 @@ fn parse_args() -> CliArgs {
     CliArgs { gui, files, dir }
 }
 
+/// Set once the terminal is in raw mode on the alternate screen.
+static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Puts the terminal back as it was. Every step is tried, none is allowed to fail the others.
+fn restore_terminal() {
+    if !TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut out = std::io::stdout();
+    let _ = out.execute(EndSynchronizedUpdate);
+    let _ = out.execute(crossterm::event::DisableBracketedPaste);
+    let _ = out.execute(crossterm::event::DisableMouseCapture);
+    let _ = terminal::disable_raw_mode();
+    let _ = out.execute(cursor::Show);
+    let _ = out.execute(terminal::LeaveAlternateScreen);
+    let _ = out.flush();
+}
+
 // Oxidy comment
 fn main() -> io::Result<()> {
     let cli = parse_args();
 
-    panic::set_hook(Box::new(|info| {
-        let _ = std::io::stdout().execute(EndSynchronizedUpdate);
-        let _ = std::io::stdout().flush();
-        let _ = terminal::disable_raw_mode();
-        let _ = std::io::stdout().execute(cursor::Show);
-        let _ = std::io::stdout().execute(terminal::LeaveAlternateScreen);
-
-        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            *s
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.as_str()
-        } else {
-            "unknown panic"
-        };
-
-        let location = info
-            .location()
-            .map(|loc| format!("{}:{}", loc.file(), loc.line()))
-            .unwrap_or_else(|| "unknown location".into());
-
-        eprintln!("\n\nOxidy crashed!\n");
-        eprintln!("Reason: {msg}");
-        eprintln!("At: {location}");
-
-        // Optional: print backtrace if enabled
-        if std::env::var("RUST_BACKTRACE").unwrap_or_default() == "1" {
-            eprintln!("\nBacktrace:\n{}", std::backtrace::Backtrace::force_capture());
-        }
-    }));
+    guard::install_hook(restore_terminal);
 
     if cli.gui { gui_main(cli.files, cli.dir)?; }
     else { tui_main(cli.files, cli.dir)?; }

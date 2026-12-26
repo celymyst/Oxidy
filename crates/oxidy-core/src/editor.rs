@@ -55,6 +55,9 @@ pub struct Options {
     pub number: bool,
     /// Distance from the cursor line instead of the line number.
     pub relative_number: bool,
+    /// Yank, delete and paste with the system clipboard when no register is named
+    /// (`:set clipboard=unnamedplus`).
+    pub clipboard: bool,
 }
 
 impl Default for Options {
@@ -71,6 +74,7 @@ impl Default for Options {
             scrolloff: 4,
             number: true,
             relative_number: true,
+            clipboard: false,
         }
     }
 }
@@ -164,6 +168,13 @@ pub struct Editor {
     pub(crate) marks: HashMap<char, Pos>,
     pub(crate) dot: Option<DotRec>,
     pub(crate) replaying: bool,
+    clipboard: Option<Box<dyn crate::register::Clipboard>>,
+    /// What this editor last put on the clipboard, with the register it came from.
+    clip_pushed: Option<(String, Reg)>,
+    /// An operator waiting for the pattern of `d/pattern`.
+    pub(crate) search_op: Option<crate::ops::SearchOp>,
+    /// The pattern the last operator search used, for `.`.
+    pub(crate) dot_search: Option<String>,
     /// True while a command runs once per cursor.
     pub(crate) in_multi: bool,
     /// Window, buffer and version the extra cursors were placed for.
@@ -206,6 +217,10 @@ pub struct Editor {
     pub(crate) assist: bool,
     /// A `complete` request is out and has not been answered.
     pub(crate) complete_pending: bool,
+    /// Copies of unsaved buffers, when the host gave the editor a place for them.
+    pub(crate) journal: Option<crate::recovery::Journal>,
+    /// When the open files were last compared with the disk.
+    pub(crate) disk_check: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -253,6 +268,10 @@ impl Editor {
             marks: HashMap::new(),
             dot: None,
             replaying: false,
+            clipboard: None,
+            clip_pushed: None,
+            search_op: None,
+            dot_search: None,
             in_multi: false,
             extra_stamp: None,
             cur_cmd: None,
@@ -287,6 +306,8 @@ impl Editor {
             popup: None,
             assist: false,
             complete_pending: false,
+            journal: None,
+            disk_check: None,
         }
     }
 
@@ -591,11 +612,98 @@ impl Editor {
             Some('/') => Some(Reg::new(self.search.pattern.clone(), crate::register::RegKind::Char)),
             Some(':') => Some(Reg::new(self.last_ex.clone(), crate::register::RegKind::Char)),
             Some('%') => Some(Reg::new(self.doc().name(), crate::register::RegKind::Char)),
+            Some('+' | '*') => self.clip_pull().or_else(|| self.regs.get(Some('+')).cloned()),
+            None | Some('"') if self.opts.clipboard => self.clip_pull().or_else(|| self.regs.get(None).cloned()),
             _ => self.regs.get(name).cloned(),
         }
     }
 
+    /// Text that arrived as one paste from the terminal or the window. Nothing in it is run as a
+    /// command, and Insert mode adds it without autoindent.
+    pub fn paste_text(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if text.is_empty() {
+            return;
+        }
+        match self.mode {
+            Mode::Insert | Mode::Replace => {
+                if !self.replaying {
+                    for c in text.chars() {
+                        self.cur_typed.push(KeyEvent::new(if c == '\n' { Key::Enter } else { Key::Char(c) }));
+                    }
+                }
+                if self.w().extra.is_empty() {
+                    self.insert_str(&text);
+                } else {
+                    self.at_each(|e| e.insert_str(&text));
+                }
+            }
+            Mode::Cmdline(_) => {
+                let line = text.lines().next().unwrap_or("");
+                let b = self.cmdline_byte(self.cmdline_cursor);
+                self.cmdline.insert_str(b, line);
+                self.cmdline_cursor += line.chars().count();
+            }
+            Mode::Normal | Mode::Visual(_) => {
+                let r = crate::register::reg_from_text(&text);
+                self.begin_tx();
+                if self.w().extra.is_empty() {
+                    self.paste_value(r, false, true, 1);
+                } else {
+                    self.at_each(|e| e.paste_value(r.clone(), false, true, 1));
+                }
+                self.finish_tx();
+            }
+        }
+        self.after_key();
+    }
+
+    /// The system clipboard's text, when there is a clipboard and it holds some.
+    pub fn clipboard_text(&self) -> Option<String> {
+        self.clipboard.as_ref()?.get().filter(|s| !s.is_empty())
+    }
+
+    pub fn set_clipboard(&mut self, c: Box<dyn crate::register::Clipboard>) {
+        self.clipboard = Some(c);
+    }
+
+    /// The clipboard as a register. Text this editor put there keeps the kind it had, so a block
+    /// yank still pastes as a block.
+    fn clip_pull(&self) -> Option<Reg> {
+        let s = self.clipboard.as_ref()?.get().filter(|s| !s.is_empty())?;
+        match &self.clip_pushed {
+            Some((pushed, reg)) if *pushed == s => Some(reg.clone()),
+            _ => Some(crate::register::reg_from_text(&s)),
+        }
+    }
+
+    /// Copies a yank or delete to the clipboard when it was aimed there.
+    pub(crate) fn clip_push(&mut self, name: Option<char>, r: &Reg) {
+        let aimed = matches!(name, Some('+' | '*')) || (name.is_none() && self.opts.clipboard);
+        if !aimed {
+            return;
+        }
+        let Some(c) = &self.clipboard else { return };
+        let s = crate::register::clip_text(r);
+        c.set(&s);
+        self.clip_pushed = Some((s, r.clone()));
+    }
+
+    /// Where mark `c` is now, in the current buffer. Uppercase marks are kept as a position.
+    pub(crate) fn get_mark(&self, c: char) -> Option<usize> {
+        let t = self.text();
+        if c.is_ascii_uppercase() {
+            return self.marks.get(&c).map(|p| t.idx_of(*p));
+        }
+        self.doc().marks.get(&c).map(|i| (*i).min(t.len_chars()))
+    }
+
     pub(crate) fn set_mark(&mut self, c: char, idx: usize) {
+        if !c.is_ascii_uppercase() {
+            let idx = idx.min(self.text().len_chars());
+            self.doc_mut().marks.insert(c, idx);
+            return;
+        }
         let p = self.text().pos_of(idx);
         self.marks.insert(c, p);
     }
@@ -1020,6 +1128,7 @@ impl Editor {
     }
 
     fn cancel_cmdline(&mut self) {
+        self.search_op = None;
         self.mode = self.cmdline_return;
         self.cmdline.clear();
         self.cmdline_cursor = 0;
@@ -1046,8 +1155,16 @@ impl Editor {
                         self.run_ex(&line);
                         self.finish_tx();
                     }
-                    CmdlineKind::SearchFwd => self.run_search(&line, true),
-                    CmdlineKind::SearchBack => self.run_search(&line, false),
+                    CmdlineKind::SearchFwd | CmdlineKind::SearchBack => {
+                        let fwd = kind == CmdlineKind::SearchFwd;
+                        if let Some(p) = self.search_op.take() {
+                            self.begin_tx();
+                            self.finish_search_op(p, &line);
+                            self.finish_tx();
+                        } else {
+                            self.run_search(&line, fwd);
+                        }
+                    }
                 }
             }
             Key::Backspace => {
@@ -1218,9 +1335,8 @@ impl Editor {
                 Some(MotionOut { idx: i, kind: MKind::Exclusive, want: Want::Col })
             }
             Motion::Mark { ch, exact } => {
-                let p = *self.marks.get(&ch)?;
+                let idx = self.get_mark(ch)?;
                 let t = self.text();
-                let idx = t.idx_of(p);
                 if exact {
                     Some(MotionOut { idx, kind: MKind::Exclusive, want: Want::Col })
                 } else {

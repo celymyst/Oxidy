@@ -313,3 +313,16 @@ fn a_second_view_reuses_the_panel_window() {
     assert_eq!(e.geometry().panes.len(), 1);
     assert_eq!(e.doc().name(), "lib.rs");
 }
+
+#[test]
+fn oil_never_renames_over_a_file_that_appeared_after_the_listing() {
+    let p = Project::new("oil-clobber");
+    let mut e = p.editor();
+    e.feed_keys(":oil src<CR>");
+    std::fs::write(p.root.join("src/late.txt"), "do not lose me\n").unwrap();
+    e.feed_keys(":%s/lib.rs/late.txt/<CR>:w<CR>");
+    assert_eq!(std::fs::read_to_string(p.root.join("src/late.txt")).unwrap(), "do not lose me\n");
+    assert!(p.root.join("src/lib.rs").exists());
+    let m = e.message().unwrap();
+    assert!(m.error && m.text.contains("exists already"), "{:?}", m.text);
+}

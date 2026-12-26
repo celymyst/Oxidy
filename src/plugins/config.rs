@@ -46,6 +46,7 @@ impl Default for Config {
                 number: None,
                 relative_numbers: None,
                 natural_scroll: Some(false),
+                clipboard: None,
                 tab_size: Some(2)
             },
             theme: Some("".to_string()),

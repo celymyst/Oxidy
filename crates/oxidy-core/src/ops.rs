@@ -24,6 +24,15 @@ fn toggle_case(c: char) -> String {
     }
 }
 
+/// An operator that waits for the pattern typed after `d/`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchOp {
+    pub op: Op,
+    pub count: Option<usize>,
+    pub reg: Option<char>,
+    pub fwd: bool,
+}
+
 impl Editor {
     pub fn exec(&mut self, cmd: Cmd) {
         let repeatable = match cmd.kind {
@@ -188,6 +197,47 @@ impl Editor {
         self.visual_eol = false;
     }
 
+    /// Waits for the pattern of `d/pattern`.
+    fn start_search_op(&mut self, op: Op, count: Option<usize>, reg: Option<char>, fwd: bool) {
+        if self.replaying {
+            // `.` uses the pattern the first run typed
+            if let Some(pat) = self.dot_search.clone() {
+                let p = SearchOp { op, count, reg, fwd };
+                self.finish_search_op(p, &pat);
+                return;
+            }
+        }
+        self.search_op = Some(SearchOp { op, count, reg, fwd });
+        let kind = if fwd { CmdlineKind::SearchFwd } else { CmdlineKind::SearchBack };
+        self.start_cmdline(kind, "");
+    }
+
+    /// Runs the operator from the cursor to where `pat` is found.
+    pub(crate) fn finish_search_op(&mut self, p: SearchOp, pat: &str) {
+        let pat = if pat.is_empty() { self.search.pattern.clone() } else { pat.to_string() };
+        if pat.is_empty() {
+            self.error("E35: No previous regular expression");
+            self.failed = true;
+            return;
+        }
+        if let Err(e) = self.search.set(&pat, p.fwd, self.opts.ignorecase, self.opts.smartcase) {
+            self.error(e);
+            self.failed = true;
+            return;
+        }
+        let from = self.cursor();
+        let Some(idx) = self.search_step(from, p.fwd, p.count.unwrap_or(1).max(1)) else {
+            self.error(format!("E486: Pattern not found: {pat}"));
+            self.failed = true;
+            return;
+        };
+        self.dot_search = Some(pat);
+        self.set_mark('\'', from);
+        let out = MotionOut { idx, kind: MKind::Exclusive, want: Want::Col };
+        let Some(region) = self.region_from_out(from, out) else { return };
+        self.apply_op(p.op, region, p.reg, 1);
+    }
+
     fn motion_region(&mut self, op: Op, m: Motion, count: Option<usize>) -> Option<Region> {
         let start = self.cursor();
         let mut out = match self.eval_motion(m, count, true) {
@@ -220,6 +270,11 @@ impl Editor {
                 }
             }
         }
+        self.region_from_out(start, out)
+    }
+
+    /// The text between `start` and where a motion landed.
+    fn region_from_out(&self, start: usize, out: MotionOut) -> Option<Region> {
         let t = self.text();
         let (a, b) = if out.idx >= start { (start, out.idx) } else { (out.idx, start) };
         Some(match out.kind {
@@ -290,6 +345,10 @@ impl Editor {
                     return;
                 }
             },
+            Target::Search { fwd } => {
+                self.start_search_op(op, count, reg, fwd);
+                return;
+            }
             Target::Motion(m) => match self.motion_region(op, m, count) {
                 Some(r) => r,
                 None => {
@@ -370,7 +429,8 @@ impl Editor {
 
     fn op_yank(&mut self, region: Region, reg: Option<char>) {
         let r = self.region_reg(&region);
-        self.regs.yank(reg, r);
+        self.regs.yank(reg, r.clone());
+        self.clip_push(reg, &r);
         let t = self.text();
         match region {
             Region::Chars { start, .. } => self.set_cur(start),
@@ -393,7 +453,8 @@ impl Editor {
 
     fn op_delete(&mut self, region: Region, reg: Option<char>) {
         let r = self.region_reg(&region);
-        self.regs.delete(reg, r);
+        self.regs.delete(reg, r.clone());
+        self.clip_push(reg, &r);
         match region {
             Region::Chars { start, end } => {
                 self.edit(start, end, "");
@@ -437,14 +498,16 @@ impl Editor {
         match region {
             Region::Chars { start, end } => {
                 let r = self.region_reg(&region);
-                self.regs.delete(reg, r);
+                self.regs.delete(reg, r.clone());
+                self.clip_push(reg, &r);
                 self.edit(start, end, "");
                 self.set_cur(start);
                 self.enter_insert(1, false);
             }
             Region::Lines { first, last } => {
                 let r = self.region_reg(&region);
-                self.regs.delete(reg, r);
+                self.regs.delete(reg, r.clone());
+                self.clip_push(reg, &r);
                 let t = self.text();
                 let indent = if self.opts.autoindent { t.indent_of(first) } else { String::new() };
                 let (a, b) = (t.line_start(first), t.line_end(last));
@@ -711,8 +774,7 @@ impl Editor {
             InsertAt::LineEnd => self.set_cur(le),
             InsertAt::FirstCol => self.set_cur(ls),
             InsertAt::LastInsert => {
-                if let Some(p) = self.marks.get(&'^').copied() {
-                    let idx = t.idx_of(p);
+                if let Some(idx) = self.get_mark('^') {
                     self.set_cur(idx);
                 }
             }
@@ -902,6 +964,11 @@ impl Editor {
             self.error("E353: Nothing in register");
             return;
         };
+        self.paste_value(r, before, cursor_after, n);
+    }
+
+    /// Pastes `r` after the cursor, or over the selection in Visual mode.
+    pub(crate) fn paste_value(&mut self, r: Reg, before: bool, cursor_after: bool, n: usize) {
         if self.visual_kind().is_none() {
             self.paste_reg(&r, before, cursor_after, n);
             return;
@@ -909,9 +976,12 @@ impl Editor {
         // replace the selection; `P` keeps the unnamed register as it was
         let Some(region) = self.visual_region(false) else { return };
         self.end_visual();
-        let keep = if before { self.get_register(None) } else { None };
+        let keep = if before { self.regs.get(None).cloned() } else { None };
+        let clip_on = self.opts.clipboard;
+        self.opts.clipboard = clip_on && !before;
         let was_last = matches!(region, Region::Lines { last, .. } if last + 1 >= self.text().line_count());
         self.op_delete(region, None);
+        self.opts.clipboard = clip_on;
         if let Some(k) = keep {
             self.regs.set('"', k);
         }

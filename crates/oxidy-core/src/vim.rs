@@ -201,6 +201,8 @@ impl Parser {
                     '[' | ']' => TextObj::Pair('[', ']'),
                     '{' | '}' | 'B' => TextObj::Pair('{', '}'),
                     '<' | '>' => TextObj::Pair('<', '>'),
+                    't' => TextObj::Tag,
+                    's' => TextObj::Sentence,
                     _ => return self.cancel(),
                 };
                 return match self.op {
@@ -333,6 +335,10 @@ impl Parser {
                     Parse::Pending
                 }
                 ':' => self.act(Action::StartEx),
+                '/' | '?' if self.op.is_some() => {
+                    let op = self.op.unwrap();
+                    self.done(CmdKind::Op { op, target: Target::Search { fwd: c == '/' } })
+                }
                 '/' => self.act(Action::StartSearch { fwd: true }),
                 '?' => self.act(Action::StartSearch { fwd: false }),
                 '\'' | '`' => {

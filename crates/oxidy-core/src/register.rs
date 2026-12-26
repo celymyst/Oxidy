@@ -22,6 +22,30 @@ impl Reg {
     }
 }
 
+/// The system clipboard. The host provides one; the core only reads and writes text.
+pub trait Clipboard {
+    /// The current text, or `None` when it cannot be read.
+    fn get(&self) -> Option<String>;
+    fn set(&self, text: &str);
+}
+
+/// What the clipboard holds after a yank of `r`: linewise text ends with a newline.
+pub fn clip_text(r: &Reg) -> String {
+    match r.kind {
+        RegKind::Line => format!("{}\n", r.text),
+        _ => r.text.clone(),
+    }
+}
+
+/// A register for text that came from outside the editor. Text ending in a newline pastes as lines.
+pub fn reg_from_text(s: &str) -> Reg {
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    match s.strip_suffix('\n') {
+        Some(body) => Reg::new(body, RegKind::Line),
+        None => Reg::new(s, RegKind::Char),
+    }
+}
+
 #[derive(Default)]
 pub struct Registers {
     regs: HashMap<char, Reg>,

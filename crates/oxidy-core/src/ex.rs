@@ -70,9 +70,9 @@ impl Editor {
             }
             Some('\'') => {
                 let m = s.chars().nth(1).ok_or("E20: Mark not set")?;
-                let p = self.marks.get(&m).ok_or("E20: Mark not set")?;
+                let idx = self.get_mark(m).ok_or("E20: Mark not set")?;
                 rest = &s[1 + m.len_utf8()..];
-                p.line as isize
+                self.text().line_of(idx) as isize
             }
             Some(c) if c.is_ascii_digit() => {
                 let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -240,6 +240,10 @@ impl Editor {
             }
             "cn" | "cnext" => self.next_location(false),
             "cp" | "cprev" | "cprevious" | "cN" => self.next_location(true),
+            "recover" | "rec" => self.ex_recover(args),
+            // exists only in debug builds, so the panic guard can be tested end to end
+            #[cfg(debug_assertions)]
+            "debugpanic" => panic!("debugpanic was asked for"),
             "diag" | "diagnostics" => self.show_diagnostics(),
             "dnext" | "dn" => self.goto_diagnostic(false),
             "dprev" | "dp" | "dprevious" => self.goto_diagnostic(true),
@@ -256,11 +260,13 @@ impl Editor {
                 let mut ok = true;
                 for i in 0..self.docs.len() {
                     if self.docs[i].path.is_some() && self.docs[i].is_modified() {
-                        match self.docs[i].save() {
+                        let saved = if bang { self.docs[i].save_force() } else { self.docs[i].save() };
+                        match saved {
                             Ok(()) => self.effects.push_back(Effect::Saved(i)),
                             Err(e) => {
                                 ok = false;
-                                self.error(format!("E212: Can't write: {e}"));
+                                let name = self.docs[i].name();
+                                self.error(format!("{name}: {e}"));
                             }
                         }
                     }
@@ -355,12 +361,16 @@ impl Editor {
             self.error("E382: Cannot write, buffer is not a file");
             return;
         }
-        let result = if args.is_empty() { self.docs[di].save() } else { self.docs[di].save_as(args) };
+        let result = match (args.is_empty(), bang) {
+            (true, false) => self.docs[di].save(),
+            (true, true) => self.docs[di].save_force(),
+            (false, _) => self.docs[di].save_as(args, bang),
+        };
         match result {
             Ok(()) => {
                 let d = &self.docs[di];
                 let lines = d.text.line_count();
-                let bytes = d.to_file_string().len();
+                let bytes = d.to_file_bytes().map(|b| b.len()).unwrap_or(0);
                 let msg = format!("\"{}\" {}L, {}B written", d.name(), lines, bytes);
                 self.set_message(msg);
                 self.effects.push_back(Effect::Saved(di));
@@ -368,8 +378,49 @@ impl Editor {
                     self.effects.push_back(Effect::Quit { force: bang });
                 }
             }
-            Err(e) => self.error(format!("E212: Can't open file for writing: {e}")),
+            Err(e) => self.error(e.to_string()),
         }
+    }
+
+    /// `:set fenc=...`: how the buffer is written from now on. The file changes on the next write.
+    fn set_file_encoding(&mut self, name: &str) {
+        let Some(enc) = crate::fileio::Encoding::parse(name) else {
+            self.error(format!("E474: Invalid argument: fileencoding={name}"));
+            return;
+        };
+        let d = self.doc_mut();
+        if d.protect.is_some() {
+            self.error("E45: this buffer is read-only because the file cannot be written back unchanged");
+            return;
+        }
+        if d.enc != enc {
+            d.enc = enc;
+            d.mark_modified();
+        }
+        self.set_message(format!("fileencoding={}", enc.name()));
+    }
+
+    /// `:set ff=unix|dos`: the line break the file is written with from now on.
+    fn set_file_format(&mut self, name: &str) {
+        let dos = match name {
+            "dos" => true,
+            "unix" => false,
+            _ => {
+                self.error(format!("E474: Invalid argument: fileformat={name}"));
+                return;
+            }
+        };
+        let d = self.doc_mut();
+        if d.crlf == dos {
+            return;
+        }
+        if dos && (0..d.text.line_count()).any(|l| d.text.line_string(l).ends_with('\r')) {
+            self.error("E474: some lines already end with ^M; remove them first (:%s/\\r$//)");
+            return;
+        }
+        d.crlf = dos;
+        d.mark_modified();
+        self.set_message(format!("fileformat={name}"));
     }
 
     fn ex_quit(&mut self, bang: bool) {
@@ -400,6 +451,35 @@ impl Editor {
                 _ => (false, name),
             };
             let flip = |cur: bool| if toggle { !cur } else { !neg };
+            match (name, val) {
+                ("fileencoding" | "fenc", Some(v)) => {
+                    self.set_file_encoding(v);
+                    continue;
+                }
+                ("fileformat" | "ff", Some(v)) => {
+                    self.set_file_format(v);
+                    continue;
+                }
+                ("clipboard" | "cb", Some(v)) => {
+                    self.opts.clipboard = v.split(',').any(|w| matches!(w, "unnamed" | "unnamedplus"));
+                    continue;
+                }
+                ("bomb", None) => {
+                    let d = self.doc();
+                    let now = d.enc == crate::fileio::Encoding::Utf8Bom;
+                    let want = flip(now);
+                    if want != now {
+                        match d.enc {
+                            crate::fileio::Encoding::Utf8 | crate::fileio::Encoding::Utf8Bom => {
+                                self.set_file_encoding(if want { "utf-8-bom" } else { "utf-8" });
+                            }
+                            _ => self.error("E474: 'bomb' only applies to UTF-8; the other encodings write their own mark"),
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let o = &mut self.opts;
             match (name, num) {
                 ("tabstop" | "ts", Some(n)) => o.tab_width = n.max(1),

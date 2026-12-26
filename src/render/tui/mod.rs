@@ -2,7 +2,7 @@ use std::io::{stdout, Stdout, Write};
 
 use crossterm::style::{ContentStyle, ResetColor, SetStyle};
 use crossterm::{cursor::{self, MoveTo}, terminal, QueueableCommand};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture};
 use crossterm::{queue, ExecutableCommand};
 
 use unicode_width::UnicodeWidthChar;
@@ -36,6 +36,8 @@ impl CrossTermRenderer {
         output.execute(terminal::EnterAlternateScreen).expect("Could not enter Alternate Screen.");
         terminal::enable_raw_mode().expect("Could not enable raw mode.");
         output.execute(EnableMouseCapture).expect("Could not enable mouse capture.");
+        // pasted text arrives as one event instead of keys that autoindent would stagger
+        let _ = output.execute(EnableBracketedPaste);
 
         Self {
             size: size.clone(),
@@ -202,9 +204,12 @@ impl Renderer for CrossTermRenderer {
 
 impl Drop for CrossTermRenderer {
     fn drop(&mut self) {
-        terminal::disable_raw_mode().expect("Could not disable raw mode.");
-        self.output.execute(terminal::LeaveAlternateScreen).expect("Could not leave alternate screen.");
-        self.output.execute(cursor::Show).expect("Could not show cursor.");
-        self.output.execute(DisableMouseCapture).expect("Could not disable mouse capture.");
+        // a failure here must not panic: Drop also runs while a panic unwinds, and one step failing
+        // (a closed terminal, say) is no reason to skip the others
+        let _ = self.output.execute(DisableBracketedPaste);
+        let _ = self.output.execute(DisableMouseCapture);
+        let _ = terminal::disable_raw_mode();
+        let _ = self.output.execute(cursor::Show);
+        let _ = self.output.execute(terminal::LeaveAlternateScreen);
     }
 }

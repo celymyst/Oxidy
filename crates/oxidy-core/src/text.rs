@@ -131,6 +131,22 @@ impl std::fmt::Display for Text {
     }
 }
 
+/// How a control character is drawn, so it is never invisible: `^M` for a carriage return,
+/// `^?` for DEL, `<85>` for the C1 range. Tab is not handled here. Other characters return None.
+pub fn control_repr(c: char) -> Option<([char; 4], usize)> {
+    let n = c as u32;
+    match n {
+        9 => None,
+        0..=0x1f => Some((['^', char::from_u32(n + 0x40).unwrap_or('?'), ' ', ' '], 2)),
+        0x7f => Some((['^', '?', ' ', ' '], 2)),
+        0x80..=0x9f => {
+            let hex = |d: u32| char::from_digit(d, 16).unwrap_or('?');
+            Some((['<', hex(n >> 4), hex(n & 15), '>'], 4))
+        }
+        _ => None,
+    }
+}
+
 impl Text {
     /// Screen column of char column `col` on `line`, with tabs and wide chars.
     pub fn display_col(&self, line: usize, col: usize, tab: usize) -> usize {
@@ -140,6 +156,8 @@ impl Text {
         for c in self.chars_at(self.line_start(line)).take(col.min(self.line_len(line))) {
             if c == '\t' {
                 w += tab - w % tab;
+            } else if let Some((_, n)) = control_repr(c) {
+                w += n;
             } else {
                 w += c.width().unwrap_or(0);
             }

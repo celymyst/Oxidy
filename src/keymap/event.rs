@@ -23,4 +23,6 @@ pub enum InputEvent {
     Mouse(MouseType),
     Scroll(Direction),
     Resize { cols: u16, rows: u16 },
+    /// Text pasted through the terminal or the window.
+    Paste(String),
 }

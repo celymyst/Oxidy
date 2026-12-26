@@ -48,6 +48,9 @@ pub enum TextObj {
     Paragraph,
     Quote(char),
     Pair(char, char),
+    /// An HTML or XML element: `it` is its content, `at` includes the tags.
+    Tag,
+    Sentence,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +74,8 @@ pub enum Target {
     Selection,
     /// Visual `X`, `D`, `Y`: the selected lines regardless of kind.
     SelectionLines,
+    /// `d/pattern`: from the cursor to where the search lands. The pattern is typed next.
+    Search { fwd: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

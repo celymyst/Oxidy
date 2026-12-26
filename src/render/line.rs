@@ -29,6 +29,13 @@ pub fn layout_line(text: &str, tab: usize) -> Vec<LineCell> {
             col += n;
             continue;
         }
+        if let Some((shown, n)) = oxidy_core::text::control_repr(ch) {
+            for c in &shown[..n] {
+                cells.push(LineCell { ch: *c, idx });
+            }
+            col += n;
+            continue;
+        }
         match ch.width().unwrap_or(0) {
             0 => {}
             1 => {
@@ -57,6 +64,9 @@ pub fn expand_tabs(text: &str, tab: usize) -> String {
             let n = tab - col % tab;
             out.extend(std::iter::repeat(' ').take(n));
             col += n;
+        } else if let Some((shown, n)) = oxidy_core::text::control_repr(ch) {
+            out.extend(&shown[..n]);
+            col += n;
         } else {
             let w = ch.width().unwrap_or(0);
             if w > 0 {
@@ -78,6 +88,16 @@ mod tests {
         let s: String = cells.iter().map(|c| c.ch).collect();
         assert_eq!(s, "a   b");
         assert_eq!(cells[4].idx, 2);
+    }
+
+    #[test]
+    fn control_characters_are_drawn_not_hidden() {
+        let s: String = layout_line("a\rb\u{7f}\u{85}", 4).iter().map(|c| c.ch).collect();
+        assert_eq!(s, "a^Mb^?<85>");
+        assert_eq!(expand_tabs("x\u{1b}y", 4), "x^[y");
+        // the cursor on the carriage return sits on its first cell
+        assert_eq!(layout_line("a\rb", 4)[1].idx, 1);
+        assert_eq!(layout_line("a\rb", 4)[2].idx, 1);
     }
 
     #[test]

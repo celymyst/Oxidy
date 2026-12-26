@@ -2,11 +2,17 @@
 //! operators. Nothing in here knows about terminals, windows or GPUs.
 
 pub mod doc;
+pub mod fileio;
+pub mod recovery;
+mod safety;
 pub mod key;
 pub mod text;
 pub mod undo;
 
-pub use doc::{DocKind, Document, OutKind, TextChange};
+pub use register::Clipboard;
+pub use doc::{DocKind, Document, OutKind, SaveError, TextChange};
+pub use fileio::Encoding;
+pub use safety::DiskChanges;
 pub use ide::{parse_location, Diagnostic, Diagnostics, Severity};
 pub use key::{Key, KeyEvent, Modifiers, parse_keys};
 pub use text::{Pos, Text};

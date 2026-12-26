@@ -329,6 +329,15 @@ impl Editor {
                     self.exec_ex(&format!("actionrun {n}"));
                 }
             }
+            OutKind::Recover => {
+                let n: String = line.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+                if n.is_empty() {
+                    self.error("No entry on this line");
+                } else {
+                    self.close_view();
+                    self.exec_ex(&format!("recover {n}"));
+                }
+            }
             OutKind::Plain => {}
         }
     }
@@ -387,17 +396,18 @@ impl Editor {
                 continue;
             }
             let Some(path) = d.path.clone() else { continue };
-            if let Ok(mut fresh) = Document::open(&path) {
-                if fresh.to_file_string() == d.to_file_string() {
-                    continue;
+            if let Ok(Some((bytes, stamp))) = crate::fileio::read_with_stamp(&path) {
+                if self.docs[i].reload_from(&bytes, stamp) {
+                    n += 1;
                 }
-                fresh.label = d.label.clone();
-                fresh.last_cursor = d.last_cursor;
-                fresh.last_top = d.last_top;
-                self.docs[i] = fresh;
-                n += 1;
             }
         }
+        self.fix_windows();
+        n
+    }
+
+    /// Puts every window's cursor and view back inside its buffer, after the text changed.
+    pub(crate) fn fix_windows(&mut self) {
         for k in 0..self.wins.len() {
             let prev = self.active;
             self.active = k;
@@ -405,7 +415,6 @@ impl Editor {
             self.ensure_visible();
             self.active = prev;
         }
-        n
     }
 
     // ----- undo tree -----
@@ -581,7 +590,13 @@ impl Editor {
         let mut problems = Vec::new();
         if renames {
             for (from, to) in removed.iter().zip(added.iter()) {
-                match std::fs::rename(dir.join(from.trim_end_matches('/')), dir.join(to.trim_end_matches('/'))) {
+                let dest = dir.join(to.trim_end_matches('/'));
+                // a rename would silently replace whatever is there
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    problems.push(format!("{from}: {to} exists already"));
+                    continue;
+                }
+                match std::fs::rename(dir.join(from.trim_end_matches('/')), &dest) {
                     Ok(()) => renamed += 1,
                     Err(e) => problems.push(format!("{from}: {e}")),
                 }
@@ -589,7 +604,8 @@ impl Editor {
         } else {
             for gone in &removed {
                 let p = dir.join(gone.trim_end_matches('/'));
-                let r = if gone.ends_with('/') { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
+                // a directory goes only when it is empty; a file goes to the trash directory when there is one
+                let r = if gone.ends_with('/') { std::fs::remove_dir(&p) } else { crate::fileio::remove_file_safely(&p).map(|_| ()) };
                 match r {
                     Ok(()) => deleted += 1,
                     Err(e) => problems.push(format!("{gone}: {e}")),

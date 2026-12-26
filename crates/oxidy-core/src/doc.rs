@@ -1,9 +1,49 @@
 //! A document: text, undo history, file association and change log.
 
+use crate::fileio::{self, Disk, DiskStamp, Encoding};
 use crate::text::{Pos, Text};
 use crate::undo::{Edit, UndoTree};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Why a buffer could not be written.
+#[derive(Debug)]
+pub enum SaveError {
+    NoName,
+    /// The file cannot be written back without changing bytes the user did not touch.
+    Protected(String),
+    /// The text has a character the file's encoding cannot hold.
+    Encoding(String),
+    /// The file on disk is not what this buffer was read from.
+    Changed,
+    /// `:w other` where `other` already exists.
+    Exists,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveError::NoName => write!(f, "E32: No file name"),
+            SaveError::Protected(r) => write!(f, "E45: not written, this is a {r}"),
+            SaveError::Encoding(m) => write!(f, "{m}"),
+            SaveError::Changed => write!(f, "E13: the file changed on disk after it was read (:w! overwrites it, :e! reads it again)"),
+            SaveError::Exists => write!(f, "E13: File exists (add ! to override)"),
+            SaveError::Io(e) => write!(f, "E212: Can't write: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+impl From<io::Error> for SaveError {
+    fn from(e: io::Error) -> Self {
+        SaveError::Io(e)
+    }
+}
 
 /// A change in terms of positions, for syntax highlighting and language servers.
 #[derive(Clone, Debug)]
@@ -42,6 +82,8 @@ pub enum OutKind {
     Branches,
     /// Numbered code actions; Enter applies the one under the cursor.
     Actions,
+    /// Entries of `:recover`; Enter opens the one under the cursor.
+    Recover,
     Plain,
 }
 
@@ -56,12 +98,29 @@ pub struct Document {
     pub path: Option<PathBuf>,
     pub version: u64,
     pub final_newline: bool,
+    /// Every line break in the file was CRLF. A file that mixes both keeps its `\r` in the
+    /// text instead, so nothing changes on write.
     pub crlf: bool,
+    /// The file was one empty line, as opposed to no bytes at all.
+    pub blank_line: bool,
+    pub enc: Encoding,
+    /// Set when the file cannot be written back unchanged. Saving is refused and the
+    /// buffer is read-only.
+    pub protect: Option<String>,
+    /// What the file on disk was the last time this buffer read or wrote it.
+    pub disk: Disk,
+    /// Set when the file changed on disk while the buffer has edits of its own.
+    pub conflict: bool,
+    /// A number that stays with the buffer when others are closed.
+    pub id: u64,
     /// Shown instead of the file name, for buffers like `*scratch*`.
     pub label: Option<String>,
     /// Where the cursor and top line were when a window last left this buffer.
     pub last_cursor: usize,
     pub last_top: usize,
+    /// Lowercase and special marks as char indexes. Every change to the text moves them, so a
+    /// mark stays on the text it was set on.
+    pub marks: std::collections::HashMap<char, usize>,
     tree: UndoTree,
     tx: Option<Tx>,
     /// While set, `commit_tx` leaves the transaction open so several commands make one undo step.
@@ -76,14 +135,9 @@ impl Document {
     }
 
     pub fn from_str(s: &str) -> Self {
-        let crlf = s.contains("\r\n");
-        let mut s = if crlf { s.replace("\r\n", "\n") } else { s.to_string() };
-        let final_newline = s.ends_with('\n') || s.is_empty();
-        if s.ends_with('\n') {
-            s.pop();
-        }
+        let (text, crlf, final_newline, blank_line) = split_text(s);
         Self {
-            text: Text::new(&s),
+            text: Text::new(&text),
             kind: DocKind::File,
             readonly: false,
             blocked: false,
@@ -92,6 +146,12 @@ impl Document {
             version: 0,
             final_newline,
             crlf,
+            blank_line,
+            enc: Encoding::Utf8,
+            protect: None,
+            disk: Disk::None,
+            conflict: false,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             label: None,
             last_cursor: 0,
             last_top: 0,
@@ -99,24 +159,45 @@ impl Document {
             tx: None,
             hold: false,
             saved: 0,
+            marks: std::collections::HashMap::new(),
             changes: Vec::new(),
         }
     }
 
+    /// A document with the contents of a file, however its bytes are encoded.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let dec = fileio::decode(bytes);
+        let mut doc = Self::from_str(&dec.text);
+        doc.enc = dec.enc;
+        doc.readonly = dec.protect.is_some();
+        doc.protect = dec.protect;
+        doc
+    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let mut doc = match std::fs::read(path) {
-            Ok(bytes) => Self::from_str(&String::from_utf8_lossy(&bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::new(),
-            Err(e) => return Err(e),
+        let mut doc = match fileio::read_with_stamp(path)? {
+            Some((bytes, stamp)) => {
+                let mut d = Self::from_bytes(&bytes);
+                d.disk = Disk::Present(stamp);
+                d
+            }
+            None => {
+                let mut d = Self::new();
+                d.disk = Disk::Missing;
+                d
+            }
         };
         doc.path = Some(path.to_path_buf());
         Ok(doc)
     }
 
-    /// The whole text as it would be written to disk.
+    /// The whole text as it would be written to disk, before encoding.
     pub fn to_file_string(&self) -> String {
         let mut s = self.text.to_string();
+        if s.is_empty() && !self.blank_line {
+            return s;
+        }
         if self.final_newline {
             s.push('\n');
         }
@@ -126,16 +207,100 @@ impl Document {
         s
     }
 
-    pub fn save(&mut self) -> io::Result<()> {
-        let path = self.path.clone().ok_or_else(|| io::Error::other("No file name"))?;
-        self.save_as(path)
+    /// The bytes that would be written. Fails when the encoding cannot hold the text.
+    pub fn to_file_bytes(&self) -> Result<Vec<u8>, String> {
+        fileio::encode(&self.to_file_string(), self.enc)
     }
 
-    pub fn save_as(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
-        std::fs::write(path.as_ref(), self.to_file_string())?;
-        self.path = Some(path.as_ref().to_path_buf());
+    pub fn save(&mut self) -> Result<(), SaveError> {
+        let path = self.path.clone().ok_or(SaveError::NoName)?;
+        self.write_to(path, false)
+    }
+
+    /// Writes even when the file changed on disk or is marked read-only.
+    pub fn save_force(&mut self) -> Result<(), SaveError> {
+        let path = self.path.clone().ok_or(SaveError::NoName)?;
+        self.write_to(path, true)
+    }
+
+    pub fn save_as(&mut self, path: impl AsRef<Path>, force: bool) -> Result<(), SaveError> {
+        self.write_to(path.as_ref().to_path_buf(), force)
+    }
+
+    fn write_to(&mut self, path: PathBuf, force: bool) -> Result<(), SaveError> {
+        if let Some(reason) = &self.protect {
+            return Err(SaveError::Protected(reason.clone()));
+        }
+        let bytes = self.to_file_bytes().map_err(SaveError::Encoding)?;
+        if !force {
+            let same = self.path.as_deref() == Some(path.as_path());
+            let now = fileio::read_with_stamp(&path)?.map(|(_, stamp)| stamp);
+            match (same, self.disk, now) {
+                (true, Disk::Present(was), Some(now)) if now.hash != was.hash || now.len != was.len => return Err(SaveError::Changed),
+                (true, Disk::Missing, Some(_)) => return Err(SaveError::Changed),
+                (false, _, Some(_)) => return Err(SaveError::Exists),
+                _ => {}
+            }
+        }
+        fileio::write_file(&path, &bytes, force)?;
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.disk = Disk::Present(DiskStamp::of(&bytes, mtime));
+        self.path = Some(path);
         self.saved = self.tree.cur;
+        self.conflict = false;
         Ok(())
+    }
+
+    /// Takes the contents of the file as they are on disk. The change is one undo step,
+    /// so a reload that threw away edits can be undone. Returns true when the text changed.
+    pub fn reload_from(&mut self, bytes: &[u8], stamp: DiskStamp) -> bool {
+        let changed = self.replace_with(bytes);
+        self.disk = Disk::Present(stamp);
+        self.saved = self.tree.cur;
+        self.conflict = false;
+        changed
+    }
+
+    /// Replaces the text with the contents of `bytes` as one undo step, keeping what is
+    /// common at both ends so the cursor and the language server see a small change.
+    /// The buffer's idea of the file on disk does not change. Returns true when the text changed.
+    pub fn replace_with(&mut self, bytes: &[u8]) -> bool {
+        self.commit_tx(0);
+        let dec = fileio::decode(bytes);
+        let (text, crlf, final_newline, blank_line) = split_text(&dec.text);
+        let old = self.text.to_string();
+        let changed = old != text;
+        if changed {
+            let a: Vec<char> = old.chars().collect();
+            let b: Vec<char> = text.chars().collect();
+            let mut pre = 0;
+            while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+                pre += 1;
+            }
+            let mut suf = 0;
+            while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+                suf += 1;
+            }
+            let inserted: String = b[pre..b.len() - suf].iter().collect();
+            let removed = self.raw_apply(pre, a.len() - suf, &inserted);
+            let after = pre + inserted.chars().count();
+            self.tree.push(vec![Edit { at: pre, removed, inserted }], pre, after);
+        }
+        self.crlf = crlf;
+        self.final_newline = final_newline;
+        self.blank_line = blank_line;
+        self.enc = dec.enc;
+        self.readonly = dec.protect.is_some();
+        self.protect = dec.protect;
+        changed
+    }
+
+    /// True when this buffer has work that the recovery journal should keep.
+    pub fn needs_journal(&self) -> bool {
+        matches!(self.kind, DocKind::File)
+            && self.protect.is_none()
+            && self.is_modified()
+            && (self.path.is_some() || self.text.len_chars() > 0)
     }
 
     pub fn name(&self) -> String {
@@ -146,6 +311,12 @@ impl Document {
             Some(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             None => "[No Name]".to_string(),
         }
+    }
+
+    /// Counts the buffer as changed without a text edit, for a new encoding or line break.
+    pub fn mark_modified(&mut self) {
+        self.saved = usize::MAX;
+        self.version += 1;
     }
 
     pub fn is_modified(&self) -> bool {
@@ -161,6 +332,7 @@ impl Document {
         self.tx = None;
         self.saved = 0;
         self.changes.clear();
+        self.marks.clear();
         self.version += 1;
     }
 
@@ -241,12 +413,25 @@ impl Document {
         }
     }
 
+    /// Moves marks for the replacement of `start..end` by `new_len` chars. A mark after the
+    /// change moves with the text; one inside the replaced part goes to its start.
+    fn shift_marks(&mut self, start: usize, end: usize, new_len: usize) {
+        for idx in self.marks.values_mut() {
+            if *idx >= end {
+                *idx = *idx - (end - start) + new_len;
+            } else if *idx > start {
+                *idx = start;
+            }
+        }
+    }
+
     fn raw_apply(&mut self, start: usize, end: usize, with: &str) -> String {
         let start_pos = self.text.pos_of(start);
         let old_end = self.text.pos_of(end);
         let removed = self.text.slice(start, end);
         self.text.remove(start, end);
         self.text.insert(start, with);
+        self.shift_marks(start, end, with.chars().count());
         self.version += 1;
         self.changes.push(TextChange {
             start: start_pos,
@@ -333,6 +518,21 @@ impl Document {
     pub fn drain_changes(&mut self) -> Vec<TextChange> {
         std::mem::take(&mut self.changes)
     }
+}
+
+/// Splits file text into what the buffer holds and the facts needed to write it back:
+/// whether every line break was CRLF, whether the text ended with one, and whether the
+/// whole file was a single empty line.
+fn split_text(s: &str) -> (String, bool, bool, bool) {
+    let newlines = s.matches('\n').count();
+    let crlf = newlines > 0 && s.matches("\r\n").count() == newlines;
+    let mut text = if crlf { s.replace("\r\n", "\n") } else { s.to_string() };
+    let final_newline = text.ends_with('\n') || text.is_empty();
+    let blank_line = text == "\n";
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    (text, crlf, final_newline, blank_line)
 }
 
 impl Default for Document {

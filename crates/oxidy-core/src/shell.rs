@@ -340,6 +340,8 @@ impl Editor {
             self.error(msg);
             return;
         }
+        // closed with !, so the text goes to the bin of discarded work first
+        self.journal_discard(i);
         if self.docs.len() == 1 {
             self.docs[0] = Document::new();
             for w in &mut self.wins {
@@ -406,23 +408,35 @@ impl Editor {
         }
     }
 
-    /// `:e` with no name: read the current file again from disk.
+    /// `:e` with no name: read the current file again from disk. The buffer keeps its undo
+    /// history and the reload is one step in it, so `u` brings back what `:e!` threw away.
     pub(crate) fn reload_buffer(&mut self) {
-        let Some(path) = self.doc().path.clone() else {
+        let cur = self.w().doc;
+        let Some(path) = self.docs[cur].path.clone() else {
             self.error("E32: No file name");
             return;
         };
-        match Document::open(&path) {
-            Ok(mut fresh) => {
-                let cur = self.w().doc;
-                fresh.label = self.docs[cur].label.clone();
-                self.docs[cur] = fresh;
+        let had_edits = self.docs[cur].is_modified();
+        let read = crate::fileio::read_with_stamp(&path);
+        match read {
+            Ok(found) => {
+                let d = &mut self.docs[cur];
+                match found {
+                    Some((bytes, stamp)) => {
+                        d.reload_from(&bytes, stamp);
+                    }
+                    None => {
+                        d.reload_from(b"", crate::fileio::DiskStamp::of(b"", None));
+                        d.disk = crate::fileio::Disk::Missing;
+                    }
+                }
                 self.clamp_cursor();
                 self.update_want();
                 self.ensure_visible();
                 let name = self.docs[cur].name();
                 let lines = self.docs[cur].text.line_count();
-                self.set_message(format!("\"{name}\" {lines}L"));
+                let note = if had_edits { " (u undoes the reload)" } else { "" };
+                self.set_message(format!("\"{name}\" {lines}L{note}"));
             }
             Err(e) => self.error(format!("E484: Can't open file {}: {e}", path.display())),
         }
@@ -538,7 +552,7 @@ impl Editor {
             name,
             modified: d.is_modified(),
             language: language_of(d.path.as_deref()),
-            encoding: "utf-8",
+            encoding: if d.protect.is_some() { "read-only" } else { d.enc.name() },
             eol: if d.crlf { "CRLF" } else { "LF" },
             line: pos.line + 1,
             col: pos.col + 1,

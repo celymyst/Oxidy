@@ -1390,6 +1390,7 @@ dependencies = [
  "dirs",
  "env_logger",
  "futures",
+ "libc",
  "naga",
  "notify",
  "oxidy-core",
@@ -1397,6 +1398,7 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
+ "signal-hook",
  "unicode-width",
  "wgpu",
  "wgpu_glyph",
@@ -1407,8 +1409,10 @@ dependencies = [
 name = "oxidy-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "regex",
  "ropey",
+ "serde_json",
  "unicode-width",
 ]
 

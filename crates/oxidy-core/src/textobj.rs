@@ -1,4 +1,4 @@
-//! Text object selection: iw, aw, ip, i", i(, and friends.
+//! Text object selection: iw, aw, ip, is, it, i", i(, and friends.
 
 use crate::cmd::TextObj;
 use crate::motion::{Class, class};
@@ -22,7 +22,194 @@ pub fn select(t: &Text, cur: usize, obj: TextObj, inner: bool, count: usize) -> 
         TextObj::Paragraph => paragraph(t, cur, inner, count),
         TextObj::Quote(q) => quote(t, cur, q, inner),
         TextObj::Pair(o, c) => pair(t, cur, o, c, inner, count),
+        TextObj::Tag => tag(t, cur, inner, count),
+        TextObj::Sentence => sentence(t, cur, inner, count),
     }
+}
+
+/// An element with both tags, as char indexes. Close tags are exclusive at the end.
+struct Element {
+    open_start: usize,
+    open_end: usize,
+    close_start: usize,
+    close_end: usize,
+}
+
+const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+
+fn at_str(chars: &[char], i: usize, s: &str) -> bool {
+    s.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c))
+}
+
+/// Every element in the text that has an open and a close tag. Comments, doctypes, processing
+/// instructions, self-closing tags and void elements such as `<br>` are not elements; a close tag
+/// with no open tag is ignored, and an open tag that is never closed is dropped.
+fn elements(t: &Text) -> Vec<Element> {
+    let chars: Vec<char> = t.chars_at(0).collect();
+    let n = chars.len();
+    let mut stack: Vec<(String, usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i] != '<' {
+            i += 1;
+            continue;
+        }
+        if at_str(&chars, i, "<!--") {
+            i += 4;
+            while i < n && !at_str(&chars, i, "-->") {
+                i += 1;
+            }
+            i += 3;
+            continue;
+        }
+        if matches!(chars.get(i + 1), Some('!') | Some('?')) {
+            while i < n && chars[i] != '>' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let closing = chars.get(i + 1) == Some(&'/');
+        let name_start = i + 1 + closing as usize;
+        let mut j = name_start;
+        while j < n && (chars[j].is_alphanumeric() || matches!(chars[j], '-' | '_' | ':' | '.')) {
+            j += 1;
+        }
+        if j == name_start {
+            i += 1;
+            continue;
+        }
+        let name: String = chars[name_start..j].iter().collect::<String>().to_lowercase();
+        let mut k = j;
+        let mut quote: Option<char> = None;
+        while k < n {
+            match (quote, chars[k]) {
+                (Some(q), c) if c == q => quote = None,
+                (None, c @ ('"' | '\'')) => quote = Some(c),
+                (None, '>') => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= n {
+            break;
+        }
+        let end = k + 1;
+        if closing {
+            if let Some(pos) = stack.iter().rposition(|(nm, _, _)| *nm == name) {
+                let (_, os, oe) = stack[pos].clone();
+                stack.truncate(pos);
+                out.push(Element { open_start: os, open_end: oe, close_start: i, close_end: end });
+            }
+        } else if chars[k - 1] != '/' && !VOID.contains(&name.as_str()) {
+            stack.push((name, i, end));
+        }
+        i = end;
+    }
+    out
+}
+
+fn tag(t: &Text, cur: usize, inner: bool, count: usize) -> Option<Region> {
+    let mut around: Vec<Element> = elements(t).into_iter().filter(|e| e.open_start <= cur && cur < e.close_end).collect();
+    // nested elements: the smaller one is the inner one
+    around.sort_by_key(|e| e.close_end - e.open_start);
+    let e = around.get(count - 1)?;
+    Some(if inner {
+        Region::Chars { start: e.open_end, end: e.close_start }
+    } else {
+        Region::Chars { start: e.open_start, end: e.close_end }
+    })
+}
+
+/// Sentences and the white space between them, within the paragraph around `cur`. A sentence ends
+/// at `.`, `!` or `?`, any closing `)]"'` after it, and then white space or the end of the paragraph.
+fn sentence(t: &Text, cur: usize, inner: bool, count: usize) -> Option<Region> {
+    let blank = |l: usize| t.line_string(l).trim().is_empty();
+    let line = t.line_of(cur);
+    if blank(line) {
+        let (mut a, mut b) = (line, line);
+        while a > 0 && blank(a - 1) {
+            a -= 1;
+        }
+        while b + 1 < t.line_count() && blank(b + 1) {
+            b += 1;
+        }
+        return Some(Region::Lines { first: a, last: b });
+    }
+    let (mut first, mut last) = (line, line);
+    while first > 0 && !blank(first - 1) {
+        first -= 1;
+    }
+    while last + 1 < t.line_count() && !blank(last + 1) {
+        last += 1;
+    }
+    let base = t.line_start(first);
+    let chars: Vec<char> = t.slice(base, t.line_end(last)).chars().collect();
+    let n = chars.len();
+    // (start, end, is white space)
+    let mut segs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let s = i;
+        if chars[i].is_whitespace() {
+            while i < n && chars[i].is_whitespace() {
+                i += 1;
+            }
+            segs.push((s, i, true));
+            continue;
+        }
+        while i < n {
+            let c = chars[i];
+            i += 1;
+            if matches!(c, '.' | '!' | '?') {
+                while i < n && matches!(chars[i], ')' | ']' | '"' | '\'') {
+                    i += 1;
+                }
+                if i >= n || chars[i].is_whitespace() {
+                    break;
+                }
+            }
+        }
+        segs.push((s, i, false));
+    }
+    let rel = cur.checked_sub(base)?.min(n.saturating_sub(1));
+    let k = segs.iter().position(|(s, e, _)| *s <= rel && rel < *e)?;
+    let (start, end) = if inner {
+        (segs[k].0, segs[(k + count - 1).min(segs.len() - 1)].1)
+    } else if segs[k].2 {
+        // white space: it and the sentences after it
+        let mut last = k;
+        let mut left = count;
+        let mut j = k + 1;
+        while j < segs.len() && left > 0 {
+            if !segs[j].2 {
+                left -= 1;
+                last = j;
+            }
+            j += 1;
+        }
+        (segs[k].0, segs[last].1)
+    } else {
+        // sentences with the white space after each; before the first one if the last has none
+        let mut last = k;
+        let mut left = count;
+        let mut j = k;
+        while j < segs.len() && left > 0 {
+            if !segs[j].2 {
+                left -= 1;
+                last = j;
+                if segs.get(j + 1).is_some_and(|s| s.2) {
+                    last = j + 1;
+                }
+            }
+            j += 1;
+        }
+        let trailing = segs[last].2;
+        let start = if !trailing && k > 0 && segs[k - 1].2 { segs[k - 1].0 } else { segs[k].0 };
+        (start, segs[last].1)
+    };
+    Some(Region::Chars { start: base + start, end: base + end })
 }
 
 fn word(t: &Text, cur: usize, big: bool, inner: bool, count: usize) -> Option<Region> {
