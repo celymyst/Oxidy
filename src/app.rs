@@ -30,6 +30,14 @@ pub fn find_project_root(start: &std::path::Path) -> (std::path::PathBuf, bool) 
     (start.to_path_buf(), false)
 }
 
+/// Editor options as the config last set them.
+#[derive(Default)]
+struct Applied {
+    tab_size: Option<usize>,
+    number: Option<bool>,
+    relative_numbers: Option<bool>,
+}
+
 pub struct App {
     pub size: Size,
     pub editor: Editor,
@@ -48,7 +56,12 @@ pub struct App {
 
     /// `tab_size` last copied from the config into the editor, so a `:set`
     /// by the user survives until the config file changes.
-    applied_tab_size: Option<usize>,
+    /// The options last applied to the editor, to notice what a new config changes.
+    applied: Applied,
+    /// The `PluginManager::generation` that `config` was copied from.
+    config_generation: u64,
+    /// The language servers the running ones were started from.
+    applied_lsps: std::collections::HashMap<String, crate::plugins::lsp::LspConfig>,
 }
 
 /// Turns a key from the terminal or window into the engine's key type.
@@ -105,7 +118,9 @@ impl App {
             ide: Ide::default(),
 
             event_receiver,
-            applied_tab_size: None,
+            applied: Applied::default(),
+            config_generation: u64::MAX,
+            applied_lsps: std::collections::HashMap::new(),
         }
     }
 
@@ -127,9 +142,10 @@ impl App {
     /// Takes in what servers and running commands have produced since the last frame.
     /// The window calls this on a timer and redraws only when it returns true.
     pub fn poll_async(&mut self) -> bool {
+        let c = self.poll_plugin_events();
         let a = self.assist.sync(&mut self.editor, &self.config);
         let b = self.ide.poll(&mut self.editor);
-        a || b
+        a || b || c
     }
 
     /// One pass of the main loop. Returns false when the editor should exit.
@@ -229,16 +245,49 @@ impl App {
         }
     }
 
-    fn poll_plugin_events(&mut self) {
-        self.plugins.poll_reload();
+    /// Picks up a reloaded config file. True when the config changed.
+    fn poll_plugin_events(&mut self) -> bool {
+        let reloaded = self.plugins.poll_reload();
+        if let Some(error) = self.plugins.last_error.take() {
+            self.editor.core.report_error(format!("config: {error}"));
+        }
+        if self.plugins.generation == self.config_generation {
+            return false;
+        }
+        self.config_generation = self.plugins.generation;
         self.config = self.plugins.config.clone();
+        self.apply_config();
+        if reloaded {
+            self.editor.core.set_message("config reloaded");
+        }
+        true
+    }
 
-        if self.config.opt.tab_size != self.applied_tab_size {
-            self.applied_tab_size = self.config.opt.tab_size;
-            if let Some(size) = self.applied_tab_size {
+    /// Hands the options that the editor itself owns to it. Each one is set only when the
+    /// config says something different from last time, so a `:set` stays until the config
+    /// is changed on that option.
+    fn apply_config(&mut self) {
+        let o = &self.config.opt;
+        let defaults = oxidy_core::Options::default();
+        if o.tab_size != self.applied.tab_size {
+            self.applied.tab_size = o.tab_size;
+            if let Some(size) = o.tab_size {
                 self.editor.core.opts.tab_width = size.max(1);
                 self.editor.core.opts.shift_width = size.max(1);
             }
+        }
+        if o.number != self.applied.number {
+            self.applied.number = o.number;
+            self.editor.core.opts.number = o.number.unwrap_or(defaults.number);
+        }
+        if o.relative_numbers != self.applied.relative_numbers {
+            self.applied.relative_numbers = o.relative_numbers;
+            self.editor.core.opts.relative_number = o.relative_numbers.unwrap_or(defaults.relative_number);
+        }
+        // running servers were started from the old commands
+        if self.config.lsps != self.applied_lsps {
+            self.applied_lsps = self.config.lsps.clone();
+            self.assist.handle("lsp", "restart", &mut self.editor);
         }
     }
 

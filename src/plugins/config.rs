@@ -43,7 +43,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             opt: Options {
-                relative_numbers: Some(false),
+                number: None,
+                relative_numbers: None,
                 natural_scroll: Some(false),
                 tab_size: Some(2)
             },
