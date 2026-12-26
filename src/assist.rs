@@ -156,6 +156,8 @@ impl Assist {
             }
         }
 
+        changed |= self.close_gone(ed);
+
         if self.changed_at.is_some_and(|t| t.elapsed() >= DEBOUNCE) {
             self.flush(ed);
             changed = true;
@@ -169,6 +171,26 @@ impl Assist {
             self.on_event(ed, event);
         }
         changed
+    }
+
+    /// Tells the servers about files whose buffer is gone, and drops what is kept for them.
+    fn close_gone(&mut self, ed: &mut Editor) -> bool {
+        let gone: Vec<PathBuf> = self.sent.keys().filter(|abs| self.doc_for(ed, abs).is_none()).cloned().collect();
+        for abs in &gone {
+            self.hub.close(abs);
+            self.sent.remove(abs);
+            self.observed.remove(abs);
+            self.dirty.remove(abs);
+            self.inflight.remove(abs);
+            self.again.remove(abs);
+            self.have_tokens.remove(abs);
+            let paths: Vec<PathBuf> = self.abs_of.iter().filter(|(_, a)| *a == abs).map(|(p, _)| p.clone()).collect();
+            for p in paths {
+                ed.syntax.forget(&p.to_string_lossy());
+                self.abs_of.remove(&p);
+            }
+        }
+        !gone.is_empty()
     }
 
     /// Sends every pending change to the servers now.
@@ -577,6 +599,26 @@ mod tests {
         r.command("hover", "");
         assert!(r.assist.dirty.is_empty());
         assert_eq!(r.assist.sent[&abs], r.ed.core.docs[0].version);
+    }
+
+    #[test]
+    fn a_deleted_buffer_is_closed_on_the_server() {
+        let Some(mut r) = rig("close") else { return };
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        let abs = std::fs::canonicalize(&r.file).unwrap();
+        assert!(r.assist.hub.is_open(&abs));
+
+        for c in ":bdelete".chars() {
+            r.ed.feed_key(oxidy_core::KeyEvent::ch(c));
+        }
+        r.ed.feed_key(oxidy_core::KeyEvent::new(oxidy_core::Key::Enter));
+        assert!(r.ed.core.docs.iter().all(|d| d.path.is_none()), "the buffer should be gone");
+        r.assist.sync(&mut r.ed, &r.config);
+
+        assert!(!r.assist.hub.is_open(&abs));
+        assert!(!r.assist.sent.contains_key(&abs));
+        assert!(!r.assist.observed.contains_key(&abs));
+        assert!(r.assist.abs_of.is_empty());
     }
 
     #[test]

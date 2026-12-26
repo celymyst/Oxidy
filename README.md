@@ -70,4 +70,3 @@ Every load starts from the defaults, so deleting a line puts that setting back. 
 - No bold font in the window.
 - Completion does not insert snippets, and code actions that only run a command are skipped.
 - Language server progress is not shown.
-- Closing a buffer does not tell the server; the file stays open there until Oxidy exits.
