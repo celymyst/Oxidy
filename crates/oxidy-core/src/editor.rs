@@ -51,6 +51,10 @@ pub struct Options {
     pub smartcase: bool,
     pub wrapscan: bool,
     pub scrolloff: usize,
+    /// Line numbers in the gutter.
+    pub number: bool,
+    /// Distance from the cursor line instead of the line number.
+    pub relative_number: bool,
 }
 
 impl Default for Options {
@@ -65,6 +69,8 @@ impl Default for Options {
             smartcase: true,
             wrapscan: true,
             scrolloff: 4,
+            number: true,
+            relative_number: true,
         }
     }
 }
@@ -180,6 +186,8 @@ pub struct Editor {
     pub(crate) ctrl_w: bool,
     pub(crate) bracket: Option<char>,
     pub(crate) comp: Option<CompCycle>,
+    /// Project file list for `:find`, read once per command-line session.
+    pub(crate) files_cache: std::cell::RefCell<Option<Vec<String>>>,
     /// After Ctrl-o in insert mode: go back to insert once one command ran.
     pub(crate) insert_once: Option<OnceState>,
 }
@@ -252,6 +260,7 @@ impl Editor {
             ctrl_w: false,
             bracket: None,
             comp: None,
+            files_cache: std::cell::RefCell::new(None),
             insert_once: None,
         }
     }
@@ -953,6 +962,8 @@ impl Editor {
         self.cmdline = initial.to_string();
         self.cmdline_cursor = initial.chars().count();
         self.hist_pos = None;
+        self.comp = None;
+        self.files_cache.replace(None);
     }
 
     fn cmdline_byte(&self, chars: usize) -> usize {

@@ -1,187 +1,20 @@
-mod gutter_layer;
-pub use gutter_layer::GutterLayer;
+use std::io::{stdout, Stdout, Write};
 
-use std::io::{self, stdout, Stdout, Write};
-
-use crossterm::cursor::SetCursorStyle;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
-use crossterm::style::{Color, ContentStyle, ResetColor, SetStyle, StyledContent, Stylize};
+use crossterm::style::{ContentStyle, ResetColor, SetStyle};
 use crossterm::{cursor::{self, MoveTo}, terminal, QueueableCommand};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::{queue, ExecutableCommand};
 
 use unicode_width::UnicodeWidthChar;
 
-use oxidy_core::Mode;
-
 use crate::plugins::config::Config;
-use crate::render::{Renderer, PresentationLayer};
-use crate::render::line::{layout_line, WIDE_TAIL};
-use crate::core::types::{Size, Token};
-use crate::render::{RenderBuffer, RenderCell, RenderLine, Grid, Rect};
-use crate::ui::command_line::Command;
+use crate::render::Renderer;
+use crate::render::line::WIDE_TAIL;
+use crate::render::shell;
+use crate::core::types::Size;
+use crate::render::{RenderCell, Grid};
 use crate::ui::ui_manager::UiManager;
 use crate::core::editor::Editor;
-
-use crate::log;
-
-/// Columns the line numbers take, including the gap before the text.
-pub const GUTTER_WIDTH: u16 = 6;
-
-pub struct TextLayer;
-
-impl TextLayer {
-    fn render_lines(grid: &mut Grid<RenderCell>, editor: &Editor, config: &Config, rect: &Rect) {
-        let theme = config.current_theme();
-        let (bg, fg) = (theme.background(), theme.foreground());
-        let (selection_bg, match_bg, current_bg) = (theme.selection(), theme.search_match(), theme.search_current());
-
-        let core = &editor.core;
-        let window = core.w();
-        let tab = core.opts.tab_width;
-        let cursor = core.cursor_pos();
-        let width = rect.cols as usize;
-        let line_count = editor.line_count();
-
-        for screen_row in 0..rect.rows as usize {
-            let row = window.top + screen_row;
-            if row >= line_count {
-                continue;
-            }
-
-            let text = editor.line(row);
-            let char_count = text.chars().count();
-            let cells = layout_line(&text, tab);
-
-            let mut colors = vec![fg; char_count];
-            for token in editor.highlighter.highlight(&text, row) {
-                for k in 0..token.text.chars().count() {
-                    if let Some(slot) = colors.get_mut(token.offset + k) {
-                        *slot = token.style.unwrap_or(fg);
-                    }
-                }
-            }
-
-            let selection = core.visual_span(row);
-            let matches = core.search_matches(row);
-            let current = matches
-                .iter()
-                .position(|&(s, e)| row == cursor.line && cursor.col >= s && cursor.col < e);
-
-            let style_at = |idx: usize| -> ContentStyle {
-                let mut text_color = colors.get(idx).copied().unwrap_or(fg);
-                let mut back = bg;
-                if let Some(m) = matches.iter().position(|&(s, e)| idx >= s && idx < e) {
-                    if Some(m) == current {
-                        back = current_bg;
-                        text_color = bg;
-                    } else {
-                        back = match_bg;
-                    }
-                }
-                if let Some((s, e)) = selection {
-                    if idx >= s && idx < e {
-                        back = selection_bg;
-                    }
-                }
-                ContentStyle::new().on(back).with(text_color)
-            };
-
-            let line = &mut grid.cells[screen_row];
-            for (i, cell) in cells.iter().enumerate() {
-                if i < window.left {
-                    continue;
-                }
-                let screen_col = i - window.left;
-                if screen_col >= width {
-                    break;
-                }
-                line[screen_col] = RenderCell { ch: cell.ch, style: style_at(cell.idx), transparent: false };
-            }
-
-            // a selection that includes the line break shows one extra cell
-            if let Some((_, e)) = selection {
-                if e > char_count {
-                    let at = cells.len();
-                    if at >= window.left && at - window.left < width {
-                        line[at - window.left] = RenderCell {
-                            ch: ' ',
-                            style: ContentStyle::new().on(selection_bg).with(fg),
-                            transparent: false,
-                        };
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-impl PresentationLayer for TextLayer {
-    fn render(editor: &Editor, ui: &UiManager, config: &Config, rect: Rect) -> Grid<RenderCell> {
-        let mut grid = Grid::new(
-            rect.rows as usize,
-            rect.cols as usize,
-            RenderCell::space(config)
-        );
-
-        Self::render_lines(&mut grid, editor, config, &rect);
-
-        grid
-    }
-}
-
-pub struct UiLayer;
-
-impl PresentationLayer for UiLayer {
-    fn render(editor: &Editor, ui: &UiManager, config: &Config, rect: Rect) -> Grid<RenderCell> {
-        let mut grid = Grid::new(
-            rect.rows as usize,
-            rect.cols as usize,
-            RenderCell::blank()
-        );
-
-        ui.render(&mut grid);
-
-        grid
-    }
-}
-
-pub struct Composite;
-
-impl Composite {
-    pub fn merge(
-        gutter: &Grid<RenderCell>,
-        text: &Grid<RenderCell>,
-    ) -> Grid<RenderCell> {
-
-        let mut out = gutter.clone();
-
-        for row in 0..out.rows() {
-            out.cells[row].extend_from_slice(&text.cells[row]);
-        }
-
-        out
-    }
-
-    pub fn overlay(
-        base: &Grid<RenderCell>,
-        overlay: &Grid<RenderCell>
-    ) -> Grid<RenderCell> {
-        let mut out = base.clone();
-
-        for row in 0..overlay.cells.len() {
-            for col in 0..overlay.cells[row].len() {
-                let cell = overlay.cells[row][col].clone();
-                if !cell.transparent {
-                    out.cells[row][col] = cell;
-                }
-            }
-        }
-
-        out
-    }
-}
-
 
 pub struct CrossTermRenderer {
     pub size: Size,
@@ -195,6 +28,7 @@ pub struct CrossTermRenderer {
     /// Set when the frame being built matches the one on screen.
     frame_unchanged: bool,
     cursor_unchanged: bool,
+    cursor_visible: bool,
 }
 
 impl CrossTermRenderer {
@@ -216,6 +50,7 @@ impl CrossTermRenderer {
             last_cursor: None,
             frame_unchanged: false,
             cursor_unchanged: false,
+            cursor_visible: true,
         }
     }
 
@@ -298,74 +133,37 @@ impl Renderer for CrossTermRenderer {
         queue!(self.frame_buf, terminal::BeginSynchronizedUpdate, cursor::Hide).expect("Could not begin frame.");
     }
 
-    fn draw_buffer(&mut self, editor: &Editor, ui: &UiManager, config: &Config) {
-        let gutter_width = GUTTER_WIDTH;
-        let ui_offset = ui.top_offset();
-        let (rows, text_cols) = self.text_viewport(editor.line_count(), ui_offset, ui.bottom_offset());
+    fn draw_buffer(&mut self, editor: &Editor, _ui: &UiManager, config: &Config) {
+        let frame = shell::paint(editor, config, self.size.rows as usize, self.size.cols as usize);
+        self.draw_frame(frame.grid, config);
 
-        let mut final_frame = Grid::new(
-            self.size.rows as usize,
-            self.size.cols as usize,
-            RenderCell::space(config)
-        );
-
-        let gutter = GutterLayer::render(editor, ui, config, Rect {
-            x: 0, y: 0,
-            cols: gutter_width,
-            rows: rows as u16
-        });
-
-        let text = TextLayer::render(editor, ui, config, Rect {
-            x: gutter_width, y: 0,
-            cols: text_cols as u16,
-            rows: rows as u16
-        });
-
-        let view_frame = Composite::merge(&gutter, &text);
-        final_frame.blit(&view_frame, 0, ui_offset);
-
-        let ui_layer = UiLayer::render(editor, ui, config, Rect {
-            x: 0, y: 0,
-            cols: self.size.cols,
-            rows: self.size.rows
-        });
-
-        final_frame = Composite::overlay(&final_frame, &ui_layer);
-
-        self.draw_frame(final_frame, config);
-
-        let core = &editor.core;
-        let (col, row) = match (core.mode(), ui.get::<Command>()) {
-            (Mode::Cmdline(_), Some(command)) => (command.cursor_column(), (self.size.rows as usize).saturating_sub(1)),
-            _ => {
-                let pos = core.cursor_pos();
-                let window = core.w();
-                let display = core.text().display_col(pos.line, pos.col, core.opts.tab_width);
-                (
-                    gutter_width as usize + display.saturating_sub(window.left),
-                    ui_offset + pos.line.saturating_sub(window.top),
-                )
+        // (column, row, style code); style 255 means the cursor is hidden
+        let place = match &frame.cursor {
+            Some(c) => {
+                let code = match c.style {
+                    oxidy_core::CursorStyle::Block => 0u8,
+                    oxidy_core::CursorStyle::Bar => 1,
+                    oxidy_core::CursorStyle::Underline => 2,
+                };
+                let col = c.col.min(self.size.cols.saturating_sub(1));
+                let row = c.row.min(self.size.rows.saturating_sub(1));
+                (col, row, code)
             }
+            None => (0, 0, 255),
         };
 
-        let style = core.cursor_style();
-        let col = (col.min((self.size.cols as usize).saturating_sub(1))) as u16;
-        let row = (row.min((self.size.rows as usize).saturating_sub(1))) as u16;
-        let style_code = match style {
-            oxidy_core::CursorStyle::Block => 0u8,
-            oxidy_core::CursorStyle::Bar => 1,
-            oxidy_core::CursorStyle::Underline => 2,
-        };
+        self.cursor_unchanged = self.last_cursor == Some(place);
+        self.last_cursor = Some(place);
+        self.cursor_visible = place.2 != 255;
 
-        self.cursor_unchanged = self.last_cursor == Some((col, row, style_code));
-        self.last_cursor = Some((col, row, style_code));
-
-        let _ = queue!(self.frame_buf, match style {
-            oxidy_core::CursorStyle::Block => cursor::SetCursorStyle::BlinkingBlock,
-            oxidy_core::CursorStyle::Bar => cursor::SetCursorStyle::BlinkingBar,
-            oxidy_core::CursorStyle::Underline => cursor::SetCursorStyle::BlinkingUnderScore,
-        });
-        queue!(self.frame_buf, cursor::MoveTo(col, row)).expect("Could not move cursor.");
+        if let Some(c) = &frame.cursor {
+            let _ = queue!(self.frame_buf, match c.style {
+                oxidy_core::CursorStyle::Block => cursor::SetCursorStyle::BlinkingBlock,
+                oxidy_core::CursorStyle::Bar => cursor::SetCursorStyle::BlinkingBar,
+                oxidy_core::CursorStyle::Underline => cursor::SetCursorStyle::BlinkingUnderScore,
+            });
+            queue!(self.frame_buf, cursor::MoveTo(place.0, place.1)).expect("Could not move cursor.");
+        }
     }
 
     fn end_frame(&mut self) {
@@ -375,7 +173,10 @@ impl Renderer for CrossTermRenderer {
             return;
         }
 
-        queue!(self.frame_buf, cursor::Show, terminal::EndSynchronizedUpdate).expect("Could not end frame.");
+        if self.cursor_visible {
+            queue!(self.frame_buf, cursor::Show).expect("Could not show cursor.");
+        }
+        queue!(self.frame_buf, terminal::EndSynchronizedUpdate).expect("Could not end frame.");
 
         let mut out = self.output.lock();
         out.write_all(&self.frame_buf).expect("Could not write frame.");
@@ -391,10 +192,8 @@ impl Renderer for CrossTermRenderer {
         self.last_cursor = None;
     }
 
-    fn text_viewport(&self, _line_count: usize, top_offset: usize, bottom_offset: usize) -> (usize, usize) {
-        let rows = (self.size.rows as usize).saturating_sub(top_offset + bottom_offset).max(1);
-        let cols = (self.size.cols as usize).saturating_sub(GUTTER_WIDTH as usize).max(1);
-        (rows, cols)
+    fn area(&self) -> (usize, usize) {
+        (self.size.rows as usize, self.size.cols as usize)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

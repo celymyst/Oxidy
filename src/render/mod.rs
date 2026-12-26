@@ -1,5 +1,6 @@
 pub mod cell;
 pub mod line;
+pub mod shell;
 pub mod tui;
 pub mod gui;
 
@@ -16,9 +17,8 @@ pub trait Renderer {
     fn end_frame(&mut self);
     fn resize(&mut self, new_size: Size);
 
-    /// Rows and columns the text area has, after the bars around it.
-    /// `line_count` is there because the gutter grows with the number of lines.
-    fn text_viewport(&self, line_count: usize, top_offset: usize, bottom_offset: usize) -> (usize, usize);
+    /// Rows and columns of character cells the screen has.
+    fn area(&self) -> (usize, usize);
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }

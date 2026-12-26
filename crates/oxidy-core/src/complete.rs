@@ -96,8 +96,7 @@ fn skip_dir(name: &str) -> bool {
 }
 
 impl Editor {
-    /// Files under the project root, as paths relative to it.
-    pub fn project_files(&self) -> Vec<String> {
+    fn walk_files(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut stack = vec![(self.tree.root.clone(), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
@@ -123,15 +122,27 @@ impl Editor {
         out
     }
 
+    /// Runs `f` on the project's files, as paths relative to the root. The
+    /// list is read once per command-line session.
+    fn with_files<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
+        let mut cache = self.files_cache.borrow_mut();
+        if cache.is_none() {
+            *cache = Some(self.walk_files());
+        }
+        f(cache.as_deref().unwrap_or(&[]))
+    }
+
+    pub fn project_files(&self) -> Vec<String> {
+        self.with_files(|f| f.to_vec())
+    }
+
     /// Project files matching `query`, best first.
     pub fn find_files(&self, query: &str) -> Vec<String> {
-        let mut scored: Vec<(i32, String)> = self
-            .project_files()
-            .into_iter()
-            .filter_map(|f| fuzzy_score(query, &f).map(|s| (s, f)))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, f)| f).collect()
+        self.with_files(|files| {
+            let mut v: Vec<(i32, &String)> = files.iter().filter_map(|f| fuzzy_score(query, f).map(|s| (s, f))).collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1)));
+            v.into_iter().take(200).map(|(_, f)| f.clone()).collect()
+        })
     }
 
     fn complete_path(&self, arg: &str) -> Vec<Cand> {

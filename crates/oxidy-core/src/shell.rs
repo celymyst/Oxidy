@@ -124,8 +124,11 @@ impl Editor {
 
     /// Width of the line-number column of a window, in cells.
     pub fn gutter_width(&self, win: usize) -> usize {
+        if !self.opts.number && !self.opts.relative_number {
+            return 0;
+        }
         let lines = self.docs[self.wins[win].doc].text.line_count();
-        digits(lines).max(3) + 2
+        digits(lines).max(3) + 1
     }
 
     pub(crate) fn relayout(&mut self) {
@@ -160,7 +163,8 @@ impl Editor {
         }
         geo.panes = placed.into_iter().map(|(win, rect)| Pane { win, rect, active: win == self.active }).collect();
         if let Some(t) = geo.tree {
-            self.tree.fit(t.h.saturating_sub(2));
+            // the last row of the tree column shows the project name and branch
+            self.tree.fit(t.h.saturating_sub(1));
         }
         self.geo = geo;
     }

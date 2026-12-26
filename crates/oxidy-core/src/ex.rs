@@ -364,24 +364,37 @@ impl Editor {
                 None => (opt, None),
             };
             let num = val.and_then(|v| v.parse::<usize>().ok());
+            let (toggle, name) = match name.strip_suffix('!') {
+                Some(n) => (true, n),
+                None => (false, name),
+            };
             let (neg, name) = match name.strip_prefix("no") {
-                Some(n) if !matches!(name, "number" | "nu") => (true, n),
+                Some(n) => (true, n),
                 _ => (false, name),
             };
+            let flip = |cur: bool| if toggle { !cur } else { !neg };
             let o = &mut self.opts;
             match (name, num) {
                 ("tabstop" | "ts", Some(n)) => o.tab_width = n.max(1),
                 ("shiftwidth" | "sw", Some(n)) => o.shift_width = n.max(1),
                 ("scrolloff" | "so", Some(n)) => o.scrolloff = n,
-                ("expandtab" | "et", None) => o.expand_tab = !neg,
-                ("ignorecase" | "ic", None) => o.ignorecase = !neg,
-                ("smartcase" | "scs", None) => o.smartcase = !neg,
-                ("autoindent" | "ai", None) => o.autoindent = !neg,
-                ("wrapscan" | "ws", None) => o.wrapscan = !neg,
-                ("hlsearch" | "hls", None) => self.search.highlight = !neg,
+                ("expandtab" | "et", None) => o.expand_tab = flip(o.expand_tab),
+                ("ignorecase" | "ic", None) => o.ignorecase = flip(o.ignorecase),
+                ("smartcase" | "scs", None) => o.smartcase = flip(o.smartcase),
+                ("autoindent" | "ai", None) => o.autoindent = flip(o.autoindent),
+                ("wrapscan" | "ws", None) => o.wrapscan = flip(o.wrapscan),
+                ("number" | "nu", None) => o.number = flip(o.number),
+                ("relativenumber" | "rnu", None) => o.relative_number = flip(o.relative_number),
+                ("hlsearch" | "hls", None) => {
+                    let on = flip(self.search.highlight);
+                    self.search.highlight = on;
+                }
                 _ => {
                     self.effects.push_back(Effect::Ex(format!("set {opt}")));
                 }
+            }
+            if matches!(name, "number" | "nu" | "relativenumber" | "rnu") {
+                self.relayout();
             }
         }
     }

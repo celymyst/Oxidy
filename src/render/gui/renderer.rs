@@ -188,13 +188,9 @@ impl Renderer for WgpuRenderer {
         }
     }
 
-    fn text_viewport(&self, line_count: usize, _top_offset: usize, _bottom_offset: usize) -> (usize, usize) {
-        let height = self.size.height as f32 - status_bar_height() - bottom_bar_height();
-        let rows = (height / line_height()).floor().max(1.0) as usize;
-
-        let width = self.size.width as f32 - text_origin_x(&self.font, line_count) - 20.0;
-        let cols = (width / glyph_advance(&self.font)).floor().max(1.0) as usize;
-
+    fn area(&self) -> (usize, usize) {
+        let rows = (self.size.height as f32 / line_height()).floor().max(1.0) as usize;
+        let cols = (self.size.width as f32 / glyph_advance(&self.font)).floor().max(1.0) as usize;
         (rows, cols)
     }
 

@@ -88,21 +88,22 @@ impl Layout {
         }
     }
 
-    /// Puts `new_win` next to `win`. Joins the parent when it already splits
-    /// in the same direction, so repeated `:vsplit` gives equal columns.
+    /// Puts `new_win` before `win` (left or above, as Vim does). Joins the
+    /// parent when it already splits in the same direction, so repeated
+    /// `:vsplit` gives equal columns.
     pub fn split(&mut self, win: usize, dir: SplitDir, new_win: usize) -> bool {
         match self {
             Layout::Leaf(w) if *w == win => {
-                *self = Layout::Split(dir, vec![Layout::Leaf(win), Layout::Leaf(new_win)]);
+                *self = Layout::Split(dir, vec![Layout::Leaf(new_win), Layout::Leaf(win)]);
                 true
             }
             Layout::Leaf(_) => false,
             Layout::Split(d, kids) => {
                 if let Some(i) = kids.iter().position(|k| matches!(k, Layout::Leaf(w) if *w == win)) {
                     if *d == dir {
-                        kids.insert(i + 1, Layout::Leaf(new_win));
+                        kids.insert(i, Layout::Leaf(new_win));
                     } else {
-                        kids[i] = Layout::Split(dir, vec![Layout::Leaf(win), Layout::Leaf(new_win)]);
+                        kids[i] = Layout::Split(dir, vec![Layout::Leaf(new_win), Layout::Leaf(win)]);
                     }
                     return true;
                 }
@@ -222,9 +223,10 @@ mod tests {
         l.split(1, SplitDir::Stack, 2);
         let (p, _) = place(&l, Rect { x: 0, y: 0, w: 81, h: 20 });
         let panes: Vec<Pane> = p.iter().map(|(w, r)| Pane { win: *w, rect: *r, active: false }).collect();
-        assert_eq!(neighbor(&panes, 0, Dir::Right), Some(1));
-        assert_eq!(neighbor(&panes, 2, Dir::Up), Some(1));
-        assert_eq!(neighbor(&panes, 2, Dir::Left), Some(0));
-        assert_eq!(neighbor(&panes, 0, Dir::Left), None);
+        // new windows go left and above: the left column is [2 over 1], the right one is 0
+        assert_eq!(neighbor(&panes, 2, Dir::Right), Some(0));
+        assert_eq!(neighbor(&panes, 1, Dir::Up), Some(2));
+        assert_eq!(neighbor(&panes, 0, Dir::Left).is_some(), true);
+        assert_eq!(neighbor(&panes, 2, Dir::Left), None);
     }
 }

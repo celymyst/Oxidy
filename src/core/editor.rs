@@ -35,6 +35,11 @@ pub struct Editor {
     pub pending_ex: Vec<String>,
     /// Paths from `:e`, waiting for the app to open them.
     pub pending_open: Vec<String>,
+    /// Current git branch of the project, empty outside a repository.
+    pub branch: String,
+    /// Diagnostic counts for the status line.
+    pub warnings: usize,
+    pub errors: usize,
 }
 
 impl Editor {
@@ -45,7 +50,28 @@ impl Editor {
             event_sender,
             pending_ex: Vec::new(),
             pending_open: Vec::new(),
+            branch: String::new(),
+            warnings: 0,
+            errors: 0,
         }
+    }
+
+    /// Reads the branch name from git. Leaves it empty when there is none.
+    pub fn refresh_branch(&mut self) {
+        let root = self.core.tree.root.clone();
+        let run = |args: &[&str]| -> Option<String> {
+            let out = std::process::Command::new("git").arg("-C").arg(&root).args(args).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        };
+        self.branch = match run(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Some(b) if b == "HEAD" => run(&["rev-parse", "--short", "HEAD"]).unwrap_or(b),
+            Some(b) => b,
+            None => String::new(),
+        };
     }
 
     /// Opens `path`. A path that does not exist yet becomes an empty document
@@ -83,6 +109,7 @@ impl Editor {
                 }
                 Effect::Saved(doc) => {
                     let _ = self.event_sender.send(EditorEvent::SaveRequested(BufferId(doc as u64)));
+                    self.refresh_branch();
                 }
                 Effect::Open(path) => self.pending_open.push(path),
                 Effect::Ex(line) => self.pending_ex.push(line),

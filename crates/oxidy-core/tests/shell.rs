@@ -59,7 +59,7 @@ fn vsplit_makes_two_panes_side_by_side() {
     assert_eq!(a.y, b.y);
     assert!(a.x < b.x);
     assert_eq!(a.w + 1 + b.w, 100);
-    assert!(g.panes[1].active, "the new window gets focus");
+    assert!(g.panes[0].active, "the new window opens on the left and gets focus");
 }
 
 #[test]
@@ -75,7 +75,8 @@ fn split_stacks_panes_and_keeps_a_status_row_each() {
     assert_eq!(a.y + a.h, b.y);
     // 24 rows: tab row, echo row, 22 for the body
     assert_eq!(a.h + b.h, 22);
-    assert_eq!(e.window(0).height, a.h - 1);
+    assert_eq!(e.window(g.panes[0].win).height, a.h - 1);
+    assert!(g.panes[0].active, "the new window opens above and gets focus");
 }
 
 #[test]
@@ -84,10 +85,11 @@ fn ctrl_w_moves_focus_between_panes() {
     let mut e = p.editor();
     open(&mut e, &p, "src/main.rs");
     e.feed_keys("<C-w>v");
+    // the new window is window 1 and sits on the left
     assert_eq!(e.active_window(), 1);
-    e.feed_keys("<C-w>h");
-    assert_eq!(e.active_window(), 0);
     e.feed_keys("<C-w>l");
+    assert_eq!(e.active_window(), 0);
+    e.feed_keys("<C-w>h");
     assert_eq!(e.active_window(), 1);
     e.feed_keys("<C-w>w");
     assert_eq!(e.active_window(), 0);
@@ -244,7 +246,7 @@ fn deleting_a_buffer_moves_other_windows_off_it() {
     let mut e = p.editor();
     open(&mut e, &p, "src/main.rs");
     open(&mut e, &p, "src/editor/mode.rs");
-    e.feed_keys(":vsplit<CR>:b main.rs<CR><C-w>h");
+    e.feed_keys(":vsplit<CR>:b main.rs<CR><C-w>l");
     assert_eq!(e.window_doc(0).name(), "mode.rs");
     e.feed_keys(":bdelete<CR>");
     assert_eq!(e.buffers().len(), 1);

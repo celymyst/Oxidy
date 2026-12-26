@@ -19,6 +19,19 @@ use crate::plugins::config::Config;
 use crate::log;
 use crate::KeyRepeatState;
 
+/// Walks up from `start` to the first directory that looks like a project
+/// root. Returns `start` itself, and false, when none does.
+pub fn find_project_root(start: &std::path::Path) -> (std::path::PathBuf, bool) {
+    let mut dir = Some(start);
+    while let Some(d) = dir {
+        if [".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml"].iter().any(|m| d.join(m).exists()) {
+            return (d.to_path_buf(), true);
+        }
+        dir = d.parent();
+    }
+    (start.to_path_buf(), false)
+}
+
 pub struct App {
     pub size: Size,
     pub editor: Editor,
@@ -74,7 +87,14 @@ impl App {
 
         let (event_sender, event_receiver) = channel();
 
-        let editor = Editor::new(event_sender);
+        let mut editor = Editor::new(event_sender);
+
+        // the project root decides what the tree shows and what relative paths mean
+        let (root, found) = find_project_root(&std::env::current_dir().unwrap_or_else(|_| ".".into()));
+        let _ = std::env::set_current_dir(&root);
+        editor.core.set_project_root(root);
+        editor.core.tree.visible = found;
+        editor.refresh_branch();
 
         plugins.load_config();
         plugins.start_watcher().unwrap();
@@ -196,17 +216,11 @@ impl App {
         }
     }
 
-    /// Tells the engine how many rows and columns the text area has.
+    /// Tells the engine how many cells the screen has.
     fn sync_viewport(&mut self) {
-        let (rows, cols) = self.renderer.text_viewport(
-            self.editor.line_count(),
-            self.ui.top_offset(),
-            self.ui.bottom_offset(),
-        );
-
-        let window = self.editor.core.w();
-        if window.height != rows || window.width != cols {
-            self.editor.core.set_viewport(rows, cols);
+        let (rows, cols) = self.renderer.area();
+        if self.editor.core.geometry().rows != rows || self.editor.core.geometry().cols != cols {
+            self.editor.core.set_area(rows, cols);
         }
     }
 

@@ -329,6 +329,15 @@ fn parse_args() -> CliArgs {
         }
     }
 
+    // the app changes into the project root, so paths have to be absolute by then
+    let files = files
+        .into_iter()
+        .map(|f| {
+            let p = std::path::Path::new(&f);
+            if p.is_absolute() { f } else { std::env::current_dir().map(|d| d.join(p).to_string_lossy().to_string()).unwrap_or(f) }
+        })
+        .collect();
+
     CliArgs { gui, files }
 }
 

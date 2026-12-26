@@ -26,3 +26,31 @@ pub fn mode_info(core: &Editor) -> ModeInfo {
     };
     ModeInfo { label, rgb }
 }
+
+/// The hint on the right of the echo line, short form for the terminal.
+pub fn hint_short(core: &Editor) -> String {
+    match core.mode() {
+        Mode::Insert | Mode::Replace => "ESC normal · C-o one command".to_string(),
+        Mode::Visual(_) => {
+            let n = core.visual_line_count();
+            format!("{} {} · d y > ~", n, if n == 1 { "line" } else { "lines" })
+        }
+        Mode::Cmdline(_) => "TAB complete · C-r history".to_string(),
+        Mode::Normal if core.pending_op().is_some() => "motion or text object".to_string(),
+        Mode::Normal => "SPC for commands".to_string(),
+    }
+}
+
+/// The same hints with more words, for the window.
+pub fn hint_long(core: &Editor) -> String {
+    match core.mode() {
+        Mode::Insert | Mode::Replace => "ESC normal mode · C-o run one command".to_string(),
+        Mode::Visual(_) => {
+            let n = core.visual_line_count();
+            format!("{} {} selected · d delete · y yank · > indent", n, if n == 1 { "line" } else { "lines" })
+        }
+        Mode::Cmdline(_) => "TAB complete · C-r history".to_string(),
+        Mode::Normal if core.pending_op().is_some() => "waiting for a motion or text object".to_string(),
+        Mode::Normal => "SPC for commands".to_string(),
+    }
+}
