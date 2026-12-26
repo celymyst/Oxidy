@@ -13,7 +13,6 @@ use crate::render::line::WIDE_TAIL;
 use crate::render::shell;
 use crate::core::types::Size;
 use crate::render::{RenderCell, Grid};
-use crate::ui::ui_manager::UiManager;
 use crate::core::editor::Editor;
 
 pub struct CrossTermRenderer {
@@ -133,8 +132,8 @@ impl Renderer for CrossTermRenderer {
         queue!(self.frame_buf, terminal::BeginSynchronizedUpdate, cursor::Hide).expect("Could not begin frame.");
     }
 
-    fn draw_buffer(&mut self, editor: &Editor, _ui: &UiManager, config: &Config) {
-        let frame = shell::paint(editor, config, self.size.rows as usize, self.size.cols as usize);
+    fn draw_buffer(&mut self, editor: &Editor, config: &Config) {
+        let frame = shell::paint(editor, config, self.size.rows as usize, self.size.cols as usize, false);
         self.draw_frame(frame.grid, config);
 
         // (column, row, style code); style 255 means the cursor is hidden

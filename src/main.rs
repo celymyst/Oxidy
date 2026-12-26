@@ -40,7 +40,6 @@ use crate::keymap::event::Key;
 
 use crate::core::editor::Editor;
 use crate::plugins::config::Config;
-use crate::ui::ui_manager::UiManager;
 
 #[macro_export]
 macro_rules! log {
@@ -58,7 +57,25 @@ struct KeyRepeatState {
     last_movement: Option<HashMap<Key, Instant>>,
 }
 
-fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
+/// Opens every file from the command line. The first one stays on screen.
+fn open_all(app: &mut App, file_paths: &[String], dir: Option<&str>) {
+    if let Some(dir) = dir {
+        app.set_root(std::path::PathBuf::from(dir));
+    }
+    if let Some(first) = file_paths.first() {
+        app.open_file(first.clone());
+        for other in &file_paths[1..] {
+            if let Err(e) = app.editor.open_path(other) {
+                app.editor.core.report_error(format!("Could not open {}: {}", other, e));
+            }
+        }
+        if file_paths.len() > 1 {
+            app.editor.core.switch_buffer(0);
+        }
+    }
+}
+
+fn gui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
     env_logger::init();
 
     let event_loop = winit::event_loop::EventLoop::new().unwrap();
@@ -85,9 +102,7 @@ fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
     let mut app = App::new(size, Box::new(wgpu_renderer), input);
     app.register_commands();
 
-    if let Some(input_file) = file_paths.first() {
-        app.open_file(input_file.clone());
-    }
+    open_all(&mut app, &file_paths, dir.as_deref());
 
     let mut held = winit::keyboard::ModifiersState::empty();
 
@@ -290,7 +305,7 @@ fn map_winit_key(key: &winit::keyboard::Key) -> Option<(Key, bool)> {
 }
 
 
-fn tui_main(file_paths: Vec<String>) -> io::Result<()> {
+fn tui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
     let term_size = terminal::size().expect("Size could not be determined.");
     let size = Size { cols: term_size.0, rows: term_size.1 };
         
@@ -300,9 +315,7 @@ fn tui_main(file_paths: Vec<String>) -> io::Result<()> {
 
     let mut app = App::new(size, renderer, input);
 
-    if let Some(input_file) = file_paths.first() {
-        app.open_file(input_file.clone());
-    }
+    open_all(&mut app, &file_paths, dir.as_deref());
     app.run();
 
     Ok(())
@@ -311,6 +324,8 @@ fn tui_main(file_paths: Vec<String>) -> io::Result<()> {
 struct CliArgs {
     gui: bool,
     files: Vec<String>,
+    /// A directory given on the command line: it becomes the project.
+    dir: Option<String>,
 }
 
 fn parse_args() -> CliArgs {
@@ -330,7 +345,7 @@ fn parse_args() -> CliArgs {
     }
 
     // the app changes into the project root, so paths have to be absolute by then
-    let files = files
+    let files: Vec<String> = files
         .into_iter()
         .map(|f| {
             let p = std::path::Path::new(&f);
@@ -338,7 +353,12 @@ fn parse_args() -> CliArgs {
         })
         .collect();
 
-    CliArgs { gui, files }
+    let (dirs, files): (Vec<String>, Vec<String>) = files.into_iter().partition(|f| std::path::Path::new(f).is_dir());
+    let dir = dirs.into_iter().next().map(|d| {
+        std::fs::canonicalize(&d).map(|p| p.to_string_lossy().to_string()).unwrap_or(d)
+    });
+
+    CliArgs { gui, files, dir }
 }
 
 // Oxidy comment
@@ -375,8 +395,8 @@ fn main() -> io::Result<()> {
         }
     }));
 
-    if cli.gui { gui_main(cli.files)?; }
-    else { tui_main(cli.files)?; }
+    if cli.gui { gui_main(cli.files, cli.dir)?; }
+    else { tui_main(cli.files, cli.dir)?; }
 
     Ok(())
 }

@@ -136,6 +136,9 @@ impl Editor {
         if rows == 0 || cols == 0 {
             return;
         }
+        if self.tree.visible {
+            self.tree.ensure_built();
+        }
         let tree_w = if self.tree.visible { (cols / 4).clamp(TREE_MIN, TREE_MAX).min(cols.saturating_sub(10)) } else { 0 };
         let body_y = 1;
         let body_h = rows.saturating_sub(2);
@@ -432,13 +435,17 @@ impl Editor {
         self.switch_buffer(i);
     }
 
+    /// One line for `:ls`: the shown buffer in brackets, modified ones marked with a plus.
     pub fn buffer_list_text(&self) -> String {
         self.buffers()
             .iter()
             .map(|b| {
-                let mark = if b.active { "%" } else { "" };
                 let plus = if b.modified { " +" } else { "" };
-                format!("{}{} {}{}", b.index + 1, mark, b.name, plus)
+                if b.active {
+                    format!("[{} {}{}]", b.index + 1, b.name, plus)
+                } else {
+                    format!("{} {}{}", b.index + 1, b.name, plus)
+                }
             })
             .collect::<Vec<_>>()
             .join("   ")

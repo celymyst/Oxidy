@@ -9,9 +9,6 @@ use crate::core::commands::registry::{self as command, CommandManager};
 use crate::plugins::plugin_manager::PluginManager;
 use crate::services::lsp_service::{LspService, LspServiceEvent};
 use crate::ui::mode::mode_info;
-use crate::ui::ui_manager::UiManager;
-use crate::ui::status_bar::StatusBar;
-use crate::ui::command_line::Command;
 use crate::render::Renderer;
 use crate::input::InputHandler;
 use crate::keymap::event::{InputEvent, Key, Modifiers};
@@ -38,7 +35,6 @@ pub struct App {
     pub commands: CommandManager,
     pub plugins: PluginManager,
     pub lsp: Option<LspService>,
-    pub ui: UiManager,
     pub renderer: Box<dyn Renderer>,
     pub input: Box<dyn InputHandler>,
     pub config: Config,
@@ -73,11 +69,6 @@ impl App {
         let commands = CommandManager::new();
         let mut plugins = PluginManager::new();
         let lsp = None; //LspService::new();
-        let mut ui = UiManager::new();
-        let status_bar = StatusBar::new();
-        ui.add(status_bar);
-        let command = Command::new();
-        ui.add(command);
 
         let config = Config::default();
 
@@ -105,7 +96,6 @@ impl App {
             commands,
             plugins,
             lsp,
-            ui,
             renderer,
             input,
             config,
@@ -114,6 +104,14 @@ impl App {
             event_receiver,
             applied_tab_size: None,
         }
+    }
+
+    /// Makes `dir` the project: the tree shows it and relative paths start there.
+    pub fn set_root(&mut self, dir: std::path::PathBuf) {
+        let _ = std::env::set_current_dir(&dir);
+        self.editor.core.set_project_root(dir);
+        self.editor.core.tree.visible = true;
+        self.editor.refresh_branch();
     }
 
     pub fn run(&mut self) {
@@ -154,10 +152,9 @@ impl App {
         }
 
         self.sync_viewport();
-        self.sync_ui();
 
         self.renderer.begin_frame();
-        self.renderer.draw_buffer(&self.editor, &self.ui, &self.config);
+        self.renderer.draw_buffer(&self.editor, &self.config);
         self.renderer.end_frame();
 
         true
@@ -221,50 +218,6 @@ impl App {
         let (rows, cols) = self.renderer.area();
         if self.editor.core.geometry().rows != rows || self.editor.core.geometry().cols != cols {
             self.editor.core.set_area(rows, cols);
-        }
-    }
-
-    /// Copies what the status bar and the command line show out of the engine.
-    fn sync_ui(&mut self) {
-        let core = &self.editor.core;
-        let info = mode_info(core);
-        let pos = core.cursor_pos();
-
-        let hint = if let Some(register) = core.recording() {
-            format!("recording @{}", register)
-        } else {
-            core.pending_keys().to_string()
-        };
-
-        if let Some(status) = self.ui.get_mut::<StatusBar>() {
-            status.file = core.doc().name();
-            status.modified = core.doc().is_modified();
-            status.mode_label = info.label.to_string();
-            status.mode_color = Color::Rgb { r: info.rgb.0, g: info.rgb.1, b: info.rgb.2 };
-            status.hint = hint;
-            status.pos = Cursor { row: pos.line, col: pos.col };
-        }
-
-        if let Some(command) = self.ui.get_mut::<Command>() {
-            match core.mode() {
-                Mode::Cmdline(kind) => {
-                    command.shown = true;
-                    command.prompt = match kind {
-                        CmdlineKind::Ex => ':',
-                        CmdlineKind::SearchFwd => '/',
-                        CmdlineKind::SearchBack => '?',
-                    };
-                    command.command = core.cmdline.clone();
-                    command.cursor = core.cmdline_cursor;
-                    command.message = None;
-                }
-                _ => {
-                    command.shown = false;
-                    command.command.clear();
-                    command.cursor = 0;
-                    command.message = core.message().map(|m| (m.text.clone(), m.error));
-                }
-            }
         }
     }
 

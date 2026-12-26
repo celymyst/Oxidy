@@ -12,7 +12,7 @@ use crate::core::editor::Editor;
 use crate::plugins::config::Config;
 use crate::render::line::{layout_line, WIDE_TAIL};
 use crate::render::{Grid, RenderCell};
-use crate::ui::mode::{hint_short, mode_info};
+use crate::ui::mode::{hint_long, hint_short, mode_info};
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -48,12 +48,46 @@ pub struct CursorPlace {
     pub col: u16,
     pub row: u16,
     pub style: CursorStyle,
+    /// The mode color, for frontends that draw their own cursor.
+    pub rgb: (u8, u8, u8),
+}
+
+/// A strip of cells with a base color. In the window frontend, runs inside it
+/// that have another background become rounded chips.
+#[derive(Clone, Debug)]
+pub struct Bar {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub bg: Color,
+}
+
+/// A floating box, in cells.
+#[derive(Clone, Debug)]
+pub struct Panel {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub bg: Color,
+}
+
+/// A vertical divider, in cells.
+#[derive(Clone, Debug)]
+pub struct Rule {
+    pub x: usize,
+    pub y: usize,
+    pub len: usize,
 }
 
 pub struct Frame {
     pub grid: Grid<RenderCell>,
     /// None hides the cursor.
     pub cursor: Option<CursorPlace>,
+    /// Only filled for the window frontend.
+    pub bars: Vec<Bar>,
+    pub panels: Vec<Panel>,
+    pub rules: Vec<Rule>,
 }
 
 fn st(fg: Color, bg: Color) -> ContentStyle {
@@ -117,12 +151,39 @@ struct Canvas {
     grid: Grid<RenderCell>,
     rows: usize,
     cols: usize,
+    /// Window frontend: dividers and box borders are shapes, not glyphs.
+    gui: bool,
+    bars: Vec<Bar>,
+    panels: Vec<Panel>,
+    rules: Vec<Rule>,
 }
 
 impl Canvas {
-    fn new(rows: usize, cols: usize, base: ContentStyle) -> Canvas {
+    fn new(rows: usize, cols: usize, base: ContentStyle, gui: bool) -> Canvas {
         let blank = RenderCell { ch: ' ', style: base, transparent: false };
-        Canvas { grid: Grid::new(rows, cols, blank), rows, cols }
+        Canvas { grid: Grid::new(rows, cols, blank), rows, cols, gui, bars: Vec::new(), panels: Vec::new(), rules: Vec::new() }
+    }
+
+    fn bar(&mut self, x: usize, y: usize, w: usize, bg: Color) {
+        if self.gui {
+            self.bars.push(Bar { x, y, w, bg });
+        }
+    }
+
+    fn panel(&mut self, x: usize, y: usize, w: usize, h: usize, bg: Color) {
+        if self.gui {
+            self.panels.push(Panel { x, y, w, h, bg });
+        }
+    }
+
+    fn vrule(&mut self, x: usize, y: usize, len: usize, bg: Color) {
+        if self.gui {
+            self.rules.push(Rule { x, y, len });
+        } else {
+            for row in y..y + len {
+                self.put(x, row, "│", st(RULE, bg), self.cols);
+            }
+        }
     }
 
     fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, style: ContentStyle) {
@@ -172,11 +233,11 @@ fn segs_width(s: &Segs) -> usize {
     s.iter().map(|(t, _)| width_of(t)).sum()
 }
 
-pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize) -> Frame {
+pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize, gui: bool) -> Frame {
     let core = &editor.core;
     let theme = config.current_theme();
     let (bg, fg) = (theme.background(), theme.foreground());
-    let mut cv = Canvas::new(rows, cols, st(fg, bg));
+    let mut cv = Canvas::new(rows, cols, st(fg, bg), gui);
     let geo = core.geometry().clone();
     let mut cursor: Option<CursorPlace> = None;
 
@@ -186,14 +247,10 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize) -> Fram
         paint_tree(&mut cv, editor, &t, bg);
     }
     if let Some(x) = geo.tree_sep {
-        for y in 1..rows.saturating_sub(1) {
-            cv.put(x, y, "│", st(RULE, bg), cols);
-        }
+        cv.vrule(x, 1, rows.saturating_sub(2), bg);
     }
     for s in &geo.seps {
-        for y in s.y..s.y + s.len {
-            cv.put(s.x, y, "│", st(RULE, bg), cols);
-        }
+        cv.vrule(s.x, s.y, s.len, bg);
     }
 
     let active_doc = core.w().doc;
@@ -219,12 +276,17 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize) -> Fram
 
     if let Mode::Cmdline(_) = core.mode() {
         let col = 1 + width_of(&core.cmdline.chars().take(core.cmdline_cursor).collect::<String>());
-        cursor = Some(CursorPlace { col: col.min(cols.saturating_sub(1)) as u16, row: geo.echo_y as u16, style: core.cursor_style() });
+        cursor = Some(CursorPlace {
+            col: col.min(cols.saturating_sub(1)) as u16,
+            row: geo.echo_y as u16,
+            style: core.cursor_style(),
+            rgb: mode_info(core).rgb,
+        });
     } else if core.tree.focused {
         cursor = None;
     }
 
-    Frame { grid: cv.grid, cursor }
+    Frame { grid: cv.grid, cursor, bars: cv.bars, panels: cv.panels, rules: cv.rules }
 }
 
 // ----- buffer tabs -----
@@ -232,6 +294,7 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize) -> Fram
 fn paint_tabline(cv: &mut Canvas, editor: &Editor, cols: usize) {
     let core = &editor.core;
     cv.fill(0, 0, cols, 1, st(TEXT_DIM, BAR));
+    cv.bar(0, 0, cols, BAR);
     let brand = " OXIDY ";
     let mut x = cv.put(0, 0, brand, bold(INK, BLUE), cols);
 
@@ -302,6 +365,7 @@ fn paint_tree(cv: &mut Canvas, editor: &Editor, rect: &CoreRect, bg: Color) {
         let on = current.as_ref() == Some(&row.path);
         let row_bg = if selected { RULE } else if on { BAR_ON } else { bg };
         cv.fill(rect.x, y, rect.w, 1, st(TEXT_BAR, row_bg));
+        cv.bar(rect.x, y, rect.w, bg);
         let guide = format!(" {}", "│ ".repeat(row.depth));
         let icon = if row.is_dir { if row.expanded { "▾ " } else { "▸ " } } else { "" };
         let name = if row.is_dir { format!("{}/", row.name) } else { row.name.clone() };
@@ -318,6 +382,7 @@ fn paint_tree(cv: &mut Canvas, editor: &Editor, rect: &CoreRect, bg: Color) {
     // footer: project name left, branch right
     let y = rect.y + rect.h.saturating_sub(1);
     cv.fill(rect.x, y, rect.w, 1, st(TEXT_DIM, BAR));
+    cv.bar(rect.x, y, rect.w, BAR);
     let project = tree.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
     let left = format!(" {}/", project);
     cv.put(rect.x, y, &left, st(TEXT_DIM, BAR), rect.x + rect.w);
@@ -446,7 +511,12 @@ fn paint_pane(
             let sc = display.saturating_sub(window.left);
             if sc < text_w {
                 if active {
-                    place = Some(CursorPlace { col: (text_x + sc) as u16, row: y as u16, style: core.cursor_style() });
+                    place = Some(CursorPlace {
+                        col: (text_x + sc) as u16,
+                        row: y as u16,
+                        style: core.cursor_style(),
+                        rgb: mode_info(core).rgb,
+                    });
                 } else {
                     cv.set_bg(text_x + sc, y, RULE);
                 }
@@ -463,6 +533,7 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
     let y = rect.y + rect.h.saturating_sub(1);
     let end = rect.x + rect.w;
     cv.fill(rect.x, y, rect.w, 1, st(if active { TEXT_BAR } else { TEXT_DIM }, BAR));
+    cv.bar(rect.x, y, rect.w, BAR);
     let modified = if status.modified { " [+]" } else { "" };
 
     if !active {
@@ -547,6 +618,8 @@ fn paint_echo(cv: &mut Canvas, editor: &Editor, y: usize) {
 
     let hint = if core.mode() == Mode::Normal && core.pending_op().is_none() && core.which_key().is_some() {
         "ESC close · BS back".to_string()
+    } else if cv.gui {
+        hint_long(core)
     } else {
         hint_short(core)
     };
@@ -605,17 +678,29 @@ fn paint_which_key(cv: &mut Canvas, wk: &oxidy_core::WhichKey, pane_x: usize, pa
 
     let line_style = st(TEXT_FAINT, POPUP_BG);
     let title_style = if pending { bold(INK, PINK) } else { bold(INK, BLUE) };
-    // top border: ┌─ title ───┐
     let head = format!(" {} ", wk.title);
-    let mut x = cv.put(left, top, "┌─", line_style, right);
-    x = cv.put(x, top, &head, title_style, right);
-    let fill = right.saturating_sub(x + 1);
-    x = cv.put(x, top, &"─".repeat(fill), line_style, right);
-    cv.put(x, top, "┐", line_style, right);
+    let foot = " ESC close · BS back ";
+    let foot_w = width_of(foot);
+
+    if cv.gui {
+        // the window frontend draws the rounded border itself
+        cv.panel(left, top, right - left, box_h, POPUP_BG);
+        cv.put(left + 2, top, &head, title_style, right);
+        cv.put(right.saturating_sub(foot_w + 1).max(left + 2), top + box_h - 1, foot, st(TEXT_DIM, POPUP_BG), right);
+    } else {
+        // top border: ┌─ title ───┐
+        let mut x = cv.put(left, top, "┌─", line_style, right);
+        x = cv.put(x, top, &head, title_style, right);
+        let fill = right.saturating_sub(x + 1);
+        x = cv.put(x, top, &"─".repeat(fill), line_style, right);
+        cv.put(x, top, "┐", line_style, right);
+    }
 
     for r in 0..rows {
         let y = top + 1 + r;
-        cv.put(left, y, "│ ", line_style, right);
+        if !cv.gui {
+            cv.put(left, y, "│ ", line_style, right);
+        }
         let mut x = left + 2;
         for c in 0..cols_fit {
             let Some(item) = wk.items.get(r * cols_fit + c) else { break };
@@ -624,17 +709,19 @@ fn paint_which_key(cv: &mut Canvas, wk: &oxidy_core::WhichKey, pane_x: usize, pa
             cv.put(kx, y, &head_fit(&format!("{:<16}", item.desc), 16), dstyle, right);
             x += item_w;
         }
-        cv.put(right - 2, y, " │", line_style, right);
+        if !cv.gui {
+            cv.put(right - 2, y, " │", line_style, right);
+        }
     }
 
-    let by = top + box_h - 1;
-    let foot = " ESC close · BS back ";
-    let foot_w = width_of(foot);
-    let bx = cv.put(left, by, "└", line_style, right);
-    let fill = (right - bx).saturating_sub(foot_w + 2);
-    let bx = cv.put(bx, by, &"─".repeat(fill), line_style, right);
-    let bx = cv.put(bx, by, foot, st(TEXT_DIM, POPUP_BG), right);
-    cv.put(bx, by, "─┘", line_style, right);
+    if !cv.gui {
+        let by = top + box_h - 1;
+        let bx = cv.put(left, by, "└", line_style, right);
+        let fill = (right - bx).saturating_sub(foot_w + 2);
+        let bx = cv.put(bx, by, &"─".repeat(fill), line_style, right);
+        let bx = cv.put(bx, by, foot, st(TEXT_DIM, POPUP_BG), right);
+        cv.put(bx, by, "─┘", line_style, right);
+    }
 }
 
 fn paint_completions(cv: &mut Canvas, c: &oxidy_core::Completions, left: usize, status_y: usize) {
@@ -660,6 +747,7 @@ fn paint_completions(cv: &mut Canvas, c: &oxidy_core::Completions, left: usize, 
     total += 1;
     let total = total.min(cv.cols.saturating_sub(left));
     let top = status_y - n;
+    cv.panel(left, top, total, n, MENU_BG);
     for (i, item) in shown.iter().enumerate() {
         let y = top + i;
         let on = c.selected == Some(first + i);

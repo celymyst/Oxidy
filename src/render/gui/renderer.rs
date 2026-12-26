@@ -9,12 +9,11 @@ use std::sync::Arc;
 use crate::plugins::config::Config;
 use crate::core::types::Size;
 use crate::render::{RenderCell, Grid, Rect};
-use crate::ui::ui_manager::UiManager;
 use crate::core::editor::Editor;
 
-use crate::render::gui::layer::{Layer, get_font, background::BackgroundLayer, highlight::HighlightLayer, text::TextLayer, gutter::GutterLayer, cursor::CursorLayer, ui::UiLayer};
-use crate::render::gui::utils::{hex_to_wgpu_color, srgb_to_linear, bottom_bar_height, glyph_advance, line_height, status_bar_height, text_origin_x};
-use wgpu_glyph::ab_glyph::FontArc;
+use crate::render::gui::layer::shell::ShellLayer;
+use crate::render::gui::utils::hex_to_wgpu_color;
+use crate::render::shell;
 use crate::render::Renderer;
 
 pub struct WgpuRenderer {
@@ -26,9 +25,8 @@ pub struct WgpuRenderer {
     pub render_format: TextureFormat,
 
     pub size: PhysicalSize<u32>,
-    font: FontArc,
 
-    layers: Vec<Box<dyn Layer>>,
+    shell: ShellLayer,
 }
 
 impl WgpuRenderer {
@@ -68,7 +66,7 @@ impl WgpuRenderer {
 
         let staging_belt = wgpu::util::StagingBelt::new(1024);
        
-        let mut inner_size = window.inner_size();
+        let inner_size = window.inner_size();
 
         surface.configure(
             &device,
@@ -84,17 +82,7 @@ impl WgpuRenderer {
             },
         );
 
-        let mut layers: Vec<Box<dyn Layer>> = Vec::new();
-        layers.push(Box::new(BackgroundLayer::new(&device, render_format)));
-        layers.push(Box::new(HighlightLayer::new(&device, render_format)));
-        layers.push(Box::new(GutterLayer::new(&device, render_format)));
-        layers.push(Box::new(TextLayer::new(&device, render_format)));
-        layers.push(Box::new(UiLayer::new(&device, render_format)));
-        layers.push(Box::new(CursorLayer::new(&device, render_format)));
-
-        for layer in &mut layers {
-            layer.resize(inner_size);
-        }
+        let shell = ShellLayer::new(&device, render_format);
 
         Self {
             surface,
@@ -104,8 +92,7 @@ impl WgpuRenderer {
             staging_belt,
             render_format,
             size: inner_size,
-            font: get_font(),
-            layers,
+            shell,
         }
     }
 }
@@ -113,7 +100,7 @@ impl WgpuRenderer {
 impl Renderer for WgpuRenderer {
     fn begin_frame(&mut self) {}
 
-    fn draw_buffer(&mut self, editor: &Editor, ui: &UiManager, config: &Config) {
+    fn draw_buffer(&mut self, editor: &Editor, config: &Config) {
         let mut encoder = self.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor {
                 label: Some("Redraw"),
@@ -126,7 +113,7 @@ impl Renderer for WgpuRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let theme = config.current_theme();
-        let mut bg_color = hex_to_wgpu_color(&theme.Background.unwrap_or_default());
+        let mut bg_color = hex_to_wgpu_color(&theme.Background.clone().unwrap_or_default());
         
         bg_color.a = 0.5;
         {
@@ -151,10 +138,10 @@ impl Renderer for WgpuRenderer {
             );
         }
 
-        for layer in &mut self.layers {
-            layer.update(editor, ui, config, &self.device, &self.queue, self.size);
-            layer.draw(&mut encoder, view, &self.device, &self.queue, &mut self.staging_belt, self.size);
-        }
+        let (rows, cols) = self.shell.area(self.size);
+        let frame_cells = shell::paint(editor, config, rows, cols, true);
+        self.shell.update(&frame_cells, theme.background(), theme.foreground(), &self.queue, self.size);
+        self.shell.draw(&mut encoder, view, &self.device, &mut self.staging_belt, self.size);
 
         self.staging_belt.finish();
         self.queue.submit(Some(encoder.finish()));
@@ -181,17 +168,11 @@ impl Renderer for WgpuRenderer {
                     desired_maximum_frame_latency: 2,
                 },
             );
-
-            for layer in &mut self.layers {
-                layer.resize(self.size);
-            }
         }
     }
 
     fn area(&self) -> (usize, usize) {
-        let rows = (self.size.height as f32 / line_height()).floor().max(1.0) as usize;
-        let cols = (self.size.width as f32 / glyph_advance(&self.font)).floor().max(1.0) as usize;
-        (rows, cols)
+        self.shell.area(self.size)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
