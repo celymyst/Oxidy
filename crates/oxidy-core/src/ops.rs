@@ -561,6 +561,7 @@ impl Editor {
                     self.set_cur(c);
                 }
             }
+            Action::HostEx(line) => self.effects.push_back(crate::editor::Effect::Ex(line.to_string())),
             Action::Dot => self.act_dot(count),
             Action::Paste { before, cursor_after } => self.act_paste(before, cursor_after, n, reg),
             Action::Join { spaces } => self.act_join(n, spaces),

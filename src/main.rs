@@ -7,6 +7,7 @@ use std::panic;
 use std::sync::Arc;
 
 pub mod app;
+pub mod assist;
 pub mod core;
 pub mod diagnostics;
 pub mod ide;
@@ -15,7 +16,7 @@ pub mod keymap;
 pub mod lsp;
 pub mod plugins;
 pub mod render;
-pub mod services;
+pub mod syntax;
 pub mod ui;
 
 use crossterm::cursor;

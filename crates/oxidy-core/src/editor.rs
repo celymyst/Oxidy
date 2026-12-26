@@ -194,6 +194,12 @@ pub struct Editor {
     pub(crate) files_cache: std::cell::RefCell<Option<Vec<String>>>,
     /// After Ctrl-o in insert mode: go back to insert once one command ran.
     pub(crate) insert_once: Option<OnceState>,
+    pub(crate) menu: Option<crate::assist::Menu>,
+    pub(crate) popup: Option<Vec<String>>,
+    /// A language server serves the active file.
+    pub(crate) assist: bool,
+    /// A `complete` request is out and has not been answered.
+    pub(crate) complete_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -269,6 +275,10 @@ impl Editor {
             comp: None,
             files_cache: std::cell::RefCell::new(None),
             insert_once: None,
+            menu: None,
+            popup: None,
+            assist: false,
+            complete_pending: false,
         }
     }
 
@@ -513,6 +523,9 @@ impl Editor {
     // ----- key entry point -----
 
     pub fn feed_key(&mut self, ev: KeyEvent) {
+        if self.popup.take().is_some() && ev.key == Key::Esc && self.mode == Mode::Normal {
+            return;
+        }
         if self.playing == 0 {
             if let Some((_, buf)) = &mut self.macro_rec {
                 buf.push(ev);
@@ -825,6 +838,14 @@ impl Editor {
     }
 
     pub(crate) fn insert_key(&mut self, ev: KeyEvent) {
+        if self.menu.is_some() && self.menu_key(ev) {
+            return;
+        }
+        self.insert_key_inner(ev);
+        self.after_insert_key(ev);
+    }
+
+    fn insert_key_inner(&mut self, ev: KeyEvent) {
         if !self.replaying {
             self.cur_typed.push(ev);
         }

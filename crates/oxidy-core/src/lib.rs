@@ -20,12 +20,14 @@ mod ex;
 mod ops;
 pub mod complete;
 mod ide;
+pub mod assist;
 pub mod layout;
 pub mod leader;
 pub mod shell;
 pub mod tree;
 pub mod vim;
 
+pub use assist::{EditAt, Menu, MenuItem, MENU_ROWS};
 pub use cmd::{Op, VKind};
 pub use complete::{Cand, CandKind, Completions};
 pub use layout::{Dir, Pane, Rect, Sep, SplitDir};

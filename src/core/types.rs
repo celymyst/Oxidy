@@ -44,8 +44,6 @@ pub enum Direction {
 pub enum EditorEvent {
     SaveRequested(BufferId),
     QuitRequested,
-    StartLsp(String),
-    RequestDeltaSemantics,
     None
 }
 

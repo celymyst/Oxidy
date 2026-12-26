@@ -40,6 +40,8 @@ pub enum OutKind {
     GitStatus,
     /// `git branch` lines.
     Branches,
+    /// Numbered code actions; Enter applies the one under the cursor.
+    Actions,
     Plain,
 }
 

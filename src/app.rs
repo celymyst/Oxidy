@@ -7,7 +7,7 @@ use crate::core::types::{Cursor, Direction, EditorEvent, Size};
 use crate::core::editor::Editor;
 use crate::core::commands::registry::{self as command, CommandManager};
 use crate::plugins::plugin_manager::PluginManager;
-use crate::services::lsp_service::{LspService, LspServiceEvent};
+use crate::assist::Assist;
 use crate::ide::Ide;
 use crate::ui::mode::mode_info;
 use crate::render::Renderer;
@@ -35,7 +35,8 @@ pub struct App {
     pub editor: Editor,
     pub commands: CommandManager,
     pub plugins: PluginManager,
-    pub lsp: Option<LspService>,
+    /// Language servers.
+    pub assist: Assist,
     pub renderer: Box<dyn Renderer>,
     pub input: Box<dyn InputHandler>,
     pub config: Config,
@@ -71,8 +72,6 @@ impl App {
     pub fn new(size: Size, renderer: Box<dyn Renderer>, input: Box<dyn InputHandler>) -> Self {
         let commands = CommandManager::new();
         let mut plugins = PluginManager::new();
-        let lsp = None; //LspService::new();
-
         let config = Config::default();
 
         let key_repeat = KeyRepeatState {
@@ -98,7 +97,7 @@ impl App {
             editor,
             commands,
             plugins,
-            lsp,
+            assist: Assist::new(),
             renderer,
             input,
             config,
@@ -130,29 +129,18 @@ impl App {
         self.handle_input_event();
 
         self.poll_plugin_events();
-        self.poll_lsp_events();
         self.run_host_requests();
+        self.assist.sync(&mut self.editor, &self.config);
         self.ide.poll(&mut self.editor);
 
-        let mut delta_requested = false;
         while let Ok(event) = self.event_receiver.try_recv() {
             match event {
                 EditorEvent::QuitRequested => {
+                    self.assist.shutdown();
                     return false;
                 }
-                EditorEvent::RequestDeltaSemantics => delta_requested = true,
-                // the engine already wrote the file
-                EditorEvent::SaveRequested(_) => {}
-                EditorEvent::StartLsp(_) | EditorEvent::None => {}
-            }
-        }
-
-        if delta_requested {
-            if let Some(lsp) = self.lsp.as_mut() {
-                let buffer = self.editor.snapshot();
-                lsp.did_change(&buffer.path, buffer.version, &buffer.text());
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                lsp.request_semantic_tokens(&buffer);
+                EditorEvent::SaveRequested(id) => self.assist.saved(&self.editor, id.0 as usize),
+                EditorEvent::None => {}
             }
         }
 
@@ -214,6 +202,9 @@ impl App {
             if self.ide.handle(&name, &rest, &mut self.editor) {
                 continue;
             }
+            if self.assist.handle(&name, &rest, &mut self.editor) {
+                continue;
+            }
 
             if self.commands.contains(&name) {
                 let _ = self.commands.execute(&name, args, &mut self.editor);
@@ -244,78 +235,18 @@ impl App {
         }
     }
 
-    fn poll_lsp_events(&mut self) {
-        if let Some(lsp) = self.lsp.as_mut() {
-            match lsp.poll() {
-                LspServiceEvent::Initialized => {
-                    let buffer = self.editor.snapshot();
-                    lsp.open_file(&buffer.path, &buffer.text());
-                }
-                LspServiceEvent::OpenedFile | LspServiceEvent::ReceivedDelta => {
-                    let buffer = self.editor.snapshot();
-                    lsp.request_semantic_tokens(&buffer);
-                }
-                LspServiceEvent::ReceivedSemantics { semantics: _ } => {
-                    let theme = self.config.current_theme();
-                    let buffer = self.editor.snapshot();
-                    let tokens = lsp.set_tokens(&buffer, theme);
-                    self.editor.update_tokens(tokens);
-                }
-                _ => {}
-            }
-        }
-    }
-
     pub fn open_file(&mut self, path: String) {
         self.config = self.plugins.config.clone();
+        // language servers and diagnostics identify files by absolute path
+        let path = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or(path);
 
         if let Err(error) = self.editor.open_path(&path) {
             log!("Could not open {}: {}", path, error);
             self.editor.core.report_error(format!("Could not open {}: {}", path, error));
             return;
         }
-
-        // autostart lsp if configured
-        let file_type_index = path.to_string().rfind(".");
-        if let Some(file_type_index) = file_type_index {
-            let file_type = &path[file_type_index + 1..];
-            log!("File type: {}", file_type);
-
-            if let Some(lsp_config) = self.config.lsps.get(file_type) {
-                log!("Starting lsp.");
-                self.lsp = LspService::new(lsp_config.command.clone(), lsp_config.args.clone());
-            }
-
-            if let Some(lsp) = self.lsp.as_mut() {
-                let parent = std::path::Path::new(&path)
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let root = std::fs::canonicalize(&parent).unwrap_or(parent);
-                lsp.initialize(&root.to_string_lossy());
-            }
-        }
     }
 
     /// Commands the core does not have: the host's own, run from `:name args`.
-    pub fn register_commands(&mut self) {
-        self.commands.register(
-            command::Command {
-                name: "lsp".into(),
-                description: "Interface the LSP.".into(),
-                execute: (|_editor, args| {
-                    if let Some(subcommand) = args.first() {
-                        match subcommand.as_str() {
-                            "start" => {}
-                            "end" => {}
-                            _ => {}
-                        }
-                    }
-
-                    Ok(())
-                })
-            }
-        )
-    }
+    pub fn register_commands(&mut self) {}
 }

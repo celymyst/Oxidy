@@ -12,6 +12,7 @@ use crate::core::editor::Editor;
 use crate::plugins::config::Config;
 use crate::render::line::{layout_line, WIDE_TAIL};
 use crate::render::{Grid, RenderCell};
+use crate::syntax::Palette;
 use crate::ui::mode::{hint_long, hint_short, mode_info};
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -253,9 +254,8 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize, gui: bo
         cv.vrule(s.x, s.y, s.len, bg);
     }
 
-    let active_doc = core.w().doc;
     for pane in &geo.panes {
-        let place = paint_pane(&mut cv, editor, config, pane.win, pane.rect, pane.active, active_doc == core.window(pane.win).doc);
+        let place = paint_pane(&mut cv, editor, config, pane.win, pane.rect, pane.active);
         if pane.active && !core.tree.focused {
             cursor = place;
         }
@@ -271,6 +271,16 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize, gui: bo
         }
         if let Some(c) = core.completions() {
             paint_completions(&mut cv, &c, p.rect.x + 4, status_y);
+        }
+    }
+
+    if let Some(c) = &cursor {
+        let (cx, cy) = (c.col as usize, c.row as usize);
+        if let Some(m) = core.menu() {
+            let typed = core.cursor().saturating_sub(m.anchor);
+            paint_menu(&mut cv, m, cx.saturating_sub(typed), cy, geo.echo_y);
+        } else if let Some(lines) = core.popup() {
+            paint_hover(&mut cv, lines, cx, cy, geo.echo_y);
         }
     }
 
@@ -406,10 +416,10 @@ fn paint_pane(
     win: usize,
     rect: CoreRect,
     active: bool,
-    own_tokens: bool,
 ) -> Option<CursorPlace> {
     let core = &editor.core;
     let theme = config.current_theme();
+    let palette = Palette::new(&theme);
     let (bg, fg) = (theme.background(), theme.foreground());
     let (selection_bg, match_bg, current_bg) = (theme.selection(), theme.search_match(), theme.search_current());
 
@@ -464,14 +474,8 @@ fn paint_pane(
         let mut colors = vec![fg; char_count];
         if let Some(c) = view_colors(core.window_doc(win), &line, fg) {
             colors = c;
-        } else if own_tokens {
-            for token in editor.highlighter.highlight(&line, row) {
-                for k in 0..token.text.chars().count() {
-                    if let Some(slot) = colors.get_mut(token.offset + k) {
-                        *slot = token.style.unwrap_or(fg);
-                    }
-                }
-            }
+        } else if let (DocKind::File, Some(path)) = (&doc.kind, &doc.path) {
+            colors = editor.syntax.colors(&path.to_string_lossy(), row, &|r| text.line_string(r), &palette);
         }
 
         let (selection, matches, current) = if active {
@@ -843,5 +847,109 @@ fn paint_completions(cv: &mut Canvas, c: &oxidy_core::Completions, left: usize, 
         if doc_w > 0 {
             cv.put(x, y, &head_fit(&item.doc, doc_w), st(TEXT_DIM, bg), limit);
         }
+    }
+}
+
+// ----- language server popups -----
+
+fn kind_color(kind: char) -> Color {
+    match kind {
+        'f' => TREE_DIR,
+        't' => AMBER,
+        'k' => GROUP,
+        'c' => ORANGE,
+        'v' | 'p' => TEXT_BAR,
+        _ => TEXT_DIM,
+    }
+}
+
+/// Where a box of `h` rows goes: under the cursor row if it fits above the echo row, else above.
+fn popup_top(cursor_y: usize, h: usize, limit_y: usize) -> Option<usize> {
+    if cursor_y + 1 + h <= limit_y {
+        Some(cursor_y + 1)
+    } else if cursor_y >= h + 1 {
+        Some(cursor_y - h)
+    } else {
+        None
+    }
+}
+
+/// The completion list next to the word being typed.
+fn paint_menu(cv: &mut Canvas, m: &oxidy_core::Menu, left: usize, cursor_y: usize, limit_y: usize) {
+    let n = m.shown.len().min(oxidy_core::MENU_ROWS);
+    if n == 0 {
+        return;
+    }
+    let rows: Vec<&oxidy_core::MenuItem> = m.shown.iter().skip(m.top).take(n).map(|i| &m.items[*i]).collect();
+    let label_w = rows.iter().map(|i| width_of(&i.label)).max().unwrap_or(0).min(36);
+    let detail_w = rows.iter().map(|i| width_of(&i.detail)).max().unwrap_or(0).min(32);
+    let mut w = 4 + label_w + if detail_w > 0 { 2 + detail_w } else { 0 } + 1;
+    w = w.min(cv.cols.saturating_sub(2));
+    let left = left.min(cv.cols.saturating_sub(w));
+    let Some(top) = popup_top(cursor_y, n, limit_y) else { return };
+
+    cv.panel(left, top, w, n, MENU_BG);
+    for (k, item) in rows.iter().enumerate() {
+        let y = top + k;
+        let on = m.sel == Some(m.top + k);
+        let bg = if on { MENU_ON } else { MENU_BG };
+        let fgc = if on { TEXT_ON } else { TEXT_BAR };
+        cv.fill(left, y, w, 1, st(fgc, bg));
+        let limit = left + w;
+        cv.put(left + 1, y, &item.kind.to_string(), st(kind_color(item.kind), bg), limit);
+        let x = cv.put(left + 3, y, &head_fit(&item.label, label_w), st(fgc, bg), limit);
+        if detail_w > 0 {
+            let at = (left + 3 + label_w + 2).max(x + 1);
+            cv.put(at, y, &head_fit(&item.detail, detail_w), st(TEXT_DIM, bg), limit);
+        }
+    }
+}
+
+/// Words are broken at spaces to fit `width` columns.
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in line.split(' ') {
+        let w = width_of(word);
+        if !cur.is_empty() && width_of(&cur) + 1 + w > width {
+            out.push(std::mem::take(&mut cur));
+        }
+        if w > width {
+            // a word longer than the box is cut
+            out.push(head_fit(word, width));
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    out.push(cur);
+    out
+}
+
+/// The text of a hover answer in a box next to the cursor.
+fn paint_hover(cv: &mut Canvas, lines: &[String], cursor_x: usize, cursor_y: usize, limit_y: usize) {
+    let max_w = 72.min(cv.cols.saturating_sub(4));
+    let mut rows: Vec<String> = Vec::new();
+    for l in lines {
+        if l.trim().is_empty() {
+            rows.push(String::new());
+        } else {
+            rows.extend(wrap(l, max_w));
+        }
+    }
+    const MAX_ROWS: usize = 16;
+    if rows.len() > MAX_ROWS {
+        rows.truncate(MAX_ROWS);
+        rows[MAX_ROWS - 1] = "...".to_string();
+    }
+    let w = rows.iter().map(|r| width_of(r)).max().unwrap_or(0) + 2;
+    let left = cursor_x.min(cv.cols.saturating_sub(w));
+    let Some(top) = popup_top(cursor_y, rows.len(), limit_y) else { return };
+    cv.panel(left, top, w, rows.len(), POPUP_BG);
+    for (k, r) in rows.iter().enumerate() {
+        cv.fill(left, top + k, w, 1, st(TEXT_BAR, POPUP_BG));
+        cv.put(left + 1, top + k, r, st(TEXT_BAR, POPUP_BG), left + w);
     }
 }

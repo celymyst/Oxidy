@@ -1,12 +1,10 @@
-use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::Sender;
 
-use oxidy_core::{Effect, KeyEvent, TextChange};
+use oxidy_core::{Effect, KeyEvent};
 
-use crate::core::buffer::Buffer;
-use crate::core::highlighter::Highlighter;
-use crate::core::types::{BufferId, EditorEvent, Token};
+use crate::core::types::{BufferId, EditorEvent};
+use crate::syntax::Syntax;
 
 #[macro_export]
 macro_rules! elog {
@@ -25,11 +23,11 @@ macro_rules! notify {
 /// The editor as the app and the renderers see it.
 ///
 /// Text, cursor, modes and every vim command live in `oxidy_core::Editor`.
-/// This type adds what the core does not know about: syntax tokens, the
+/// This type adds what the core does not know about: syntax colors, the
 /// event channel to the app, and the effects the core hands back.
 pub struct Editor {
     pub core: oxidy_core::Editor,
-    pub highlighter: Highlighter,
+    pub syntax: Syntax,
     pub event_sender: Sender<EditorEvent>,
     /// Ex commands the core did not recognise, waiting for the command manager.
     pub pending_ex: Vec<String>,
@@ -43,7 +41,7 @@ impl Editor {
     pub fn new(event_sender: Sender<EditorEvent>) -> Self {
         Self {
             core: oxidy_core::Editor::new(),
-            highlighter: Highlighter::new(HashMap::new()),
+            syntax: Syntax::default(),
             event_sender,
             pending_ex: Vec::new(),
             pending_open: Vec::new(),
@@ -73,7 +71,6 @@ impl Editor {
     /// that is created on the first `:w`.
     pub fn open_path(&mut self, path: &str) -> io::Result<()> {
         self.core.open_or_new(path)?;
-        self.highlighter = Highlighter::new(HashMap::new());
         Ok(())
     }
 
@@ -91,10 +88,11 @@ impl Editor {
     fn sync(&mut self) {
         let changes = self.core.doc_mut().drain_changes();
         if !changes.is_empty() {
-            for change in &changes {
-                self.shift_tokens(change);
+            if let Some(path) = self.core.doc().path.as_ref().map(|p| p.to_string_lossy().to_string()) {
+                for change in &changes {
+                    self.syntax.apply_change(&path, change);
+                }
             }
-            let _ = self.event_sender.send(EditorEvent::RequestDeltaSemantics);
         }
 
         for effect in self.core.take_effects() {
@@ -110,36 +108,6 @@ impl Editor {
                 Effect::Ex(line) => self.pending_ex.push(line),
             }
         }
-    }
-
-    /// Keeps syntax tokens roughly in place until the language server answers.
-    fn shift_tokens(&self, change: &TextChange) {
-        let removed_lines = change.removed.matches('\n').count();
-        let inserted_lines = change.inserted.matches('\n').count();
-        let (row, col) = (change.start.line, change.start.col);
-
-        if removed_lines == 0 && inserted_lines == 0 {
-            self.highlighter.apply_edit(
-                row,
-                col,
-                0,
-                change.removed.chars().count(),
-                0,
-                change.inserted.chars().count(),
-            );
-        } else if change.removed.is_empty()
-            && inserted_lines == 1
-            && change.inserted.starts_with('\n')
-            && change.inserted[1..].chars().all(|c| c == ' ' || c == '\t')
-        {
-            self.highlighter.split_row(row, col, change.inserted[1..].chars().count());
-        } else {
-            self.highlighter.reshape_rows(row, removed_lines + 1, inserted_lines + 1);
-        }
-    }
-
-    pub fn update_tokens(&mut self, tokens: Vec<Vec<Token>>) {
-        self.highlighter.update_tokens(tokens);
     }
 
     /// Text of one line without its line break.
@@ -159,14 +127,5 @@ impl Editor {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default()
-    }
-
-    /// A copy of the document for code that wants plain lines.
-    pub fn snapshot(&self) -> Buffer {
-        let text = self.core.text();
-        let lines = (0..text.line_count()).map(|i| text.line_string(i)).collect();
-        let mut buffer = Buffer::new(lines, self.path());
-        buffer.version = self.core.doc().version as u32;
-        buffer
     }
 }

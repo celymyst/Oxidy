@@ -295,6 +295,7 @@ impl Parser {
                     self.prefix = Prefix::Obj { inner: c == 'i' };
                     Parse::Pending
                 }
+                'K' if self.op.is_none() && visual.is_none() => self.act(Action::HostEx("hover")),
                 'i' => self.act(Action::Insert(InsertAt::Cursor)),
                 'a' => self.act(Action::Insert(InsertAt::After)),
                 'I' if visual == Some(VKind::Block) => self.act(Action::BlockInsert { append: false }),
@@ -464,6 +465,7 @@ impl Parser {
             'p' => self.act(Action::Paste { before: false, cursor_after: true }),
             'P' => self.act(Action::Paste { before: true, cursor_after: true }),
             'v' => self.act(Action::Reselect),
+            'd' if self.op.is_none() => self.act(Action::HostEx("definition")),
             'i' => self.act(Action::Insert(InsertAt::LastInsert)),
             'I' => self.act(Action::Insert(InsertAt::FirstCol)),
             '-' => self.act(Action::UndoTime(-1)),

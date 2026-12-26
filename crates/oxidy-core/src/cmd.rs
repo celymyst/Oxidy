@@ -127,6 +127,8 @@ pub enum Action {
     Scroll(Scroll),
     WriteQuit,
     QuitForce,
+    /// Asks the host to run this Ex line.
+    HostEx(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

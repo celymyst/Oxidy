@@ -320,6 +320,15 @@ impl Editor {
                 Some(name) => self.exec_ex(&format!("gbranch {name}")),
                 None => self.error("No branch on this line"),
             },
+            OutKind::Actions => {
+                let n: String = line.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+                if n.is_empty() {
+                    self.error("No action on this line");
+                } else {
+                    self.close_view();
+                    self.exec_ex(&format!("actionrun {n}"));
+                }
+            }
             OutKind::Plain => {}
         }
     }
