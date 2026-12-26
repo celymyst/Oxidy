@@ -124,14 +124,21 @@ impl App {
         }
     }
 
+    /// Takes in what servers and running commands have produced since the last frame.
+    /// The window calls this on a timer and redraws only when it returns true.
+    pub fn poll_async(&mut self) -> bool {
+        let a = self.assist.sync(&mut self.editor, &self.config);
+        let b = self.ide.poll(&mut self.editor);
+        a || b
+    }
+
     /// One pass of the main loop. Returns false when the editor should exit.
     pub fn step(&mut self) -> bool {
         self.handle_input_event();
 
         self.poll_plugin_events();
         self.run_host_requests();
-        self.assist.sync(&mut self.editor, &self.config);
-        self.ide.poll(&mut self.editor);
+        self.poll_async();
 
         while let Ok(event) = self.event_receiver.try_recv() {
             match event {

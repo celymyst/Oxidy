@@ -143,6 +143,15 @@ fn gui_main(file_paths: Vec<String>, dir: Option<String>) -> io::Result<()> {
                     }
                     
                 }
+                // Servers and running commands answer without any key press, so look every 50 ms.
+                winit::event::Event::AboutToWait => {
+                    if app.poll_async() {
+                        window.request_redraw();
+                    }
+                    elwt.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(50),
+                    ));
+                }
                 winit::event::Event::WindowEvent {
                     event: winit::event::WindowEvent::RedrawRequested,
                     ..

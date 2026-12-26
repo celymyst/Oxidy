@@ -121,9 +121,10 @@ impl Assist {
     }
 
     /// Runs once per frame: opens new files, sends changes after a pause,
-    /// and takes in what the servers have answered.
-    pub fn sync(&mut self, ed: &mut Editor, config: &Config) {
+    /// and takes in what the servers have answered. True when the screen may need a redraw.
+    pub fn sync(&mut self, ed: &mut Editor, config: &Config) -> bool {
         let root = ed.core.tree.root.clone();
+        let mut changed = false;
 
         for i in 0..ed.core.docs.len() {
             let d = &ed.core.docs[i];
@@ -143,6 +144,7 @@ impl Assist {
                     self.dirty.insert(abs);
                 }
                 None => {
+                    changed = true;
                     ed.syntax.track(&path.to_string_lossy());
                     let text = server_text(&ed.core.docs[i]);
                     if self.hub.open(&abs, &text, &root, &config.lsps) {
@@ -156,14 +158,17 @@ impl Assist {
 
         if self.changed_at.is_some_and(|t| t.elapsed() >= DEBOUNCE) {
             self.flush(ed);
+            changed = true;
         }
 
         let serving = self.active_abs(ed).is_some_and(|(_, abs)| self.hub.is_open(&abs));
         ed.core.set_assist(serving);
 
         for event in self.hub.poll() {
+            changed = true;
             self.on_event(ed, event);
         }
+        changed
     }
 
     /// Sends every pending change to the servers now.
@@ -384,6 +389,14 @@ impl Assist {
             ed.core.report_error("lsp: this buffer is not a file");
             return true;
         };
+        // The server answers for the text it has. Send what was typed in the last moments
+        // first, or a completion after "." is asked of the text from before the dot.
+        if self.sent.get(&abs).is_some_and(|v| *v != ed.core.docs[doc].version) {
+            self.dirty.insert(abs.clone());
+        }
+        if !self.dirty.is_empty() {
+            self.flush(ed);
+        }
         if !self.hub.is_open(&abs) {
             ed.core.report_error("lsp: no language server for this file");
             return true;
@@ -551,6 +564,19 @@ mod tests {
             r.command(name, rest);
         }
         assert!(r.ed.core.docs[0].text.to_string().starts_with("// fixed\nfn x()"));
+    }
+
+    #[test]
+    fn a_request_sends_pending_typing_first() {
+        let Some(mut r) = rig("flushfirst") else { return };
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        let abs = std::fs::canonicalize(&r.file).unwrap();
+        r.ed.feed_key(oxidy_core::KeyEvent::ch('A'));
+        r.ed.feed_key(oxidy_core::KeyEvent::ch('x'));
+        // no sync ran since the keystroke, as when the key and the request come in one frame
+        r.command("hover", "");
+        assert!(r.assist.dirty.is_empty());
+        assert_eq!(r.assist.sent[&abs], r.ed.core.docs[0].version);
     }
 
     #[test]

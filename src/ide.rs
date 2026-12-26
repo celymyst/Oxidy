@@ -261,8 +261,9 @@ impl Ide {
     }
 
     /// Moves a running command's output into its buffer. Call once per frame.
-    pub fn poll(&mut self, editor: &mut Editor) {
-        let Some(job) = self.job.as_mut() else { return };
+    /// True when output arrived or the command ended, so the screen needs a redraw.
+    pub fn poll(&mut self, editor: &mut Editor) -> bool {
+        let Some(job) = self.job.as_mut() else { return false };
         let mut text = String::new();
         let mut taken = 0;
         while taken < LINES_PER_POLL {
@@ -282,11 +283,12 @@ impl Ide {
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
-        if !text.is_empty() {
+        let got_output = !text.is_empty();
+        if got_output {
             editor.core.append_output(job.label, &text);
         }
         if job.open_streams > 0 {
-            return;
+            return got_output;
         }
         let mut job = self.job.take().expect("job present");
         let code = job.child.wait().ok().and_then(|s| s.code());
@@ -307,6 +309,7 @@ impl Ide {
         } else {
             editor.core.set_message(summary);
         }
+        true
     }
 }
 

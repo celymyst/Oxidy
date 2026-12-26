@@ -881,8 +881,11 @@ fn paint_menu(cv: &mut Canvas, m: &oxidy_core::Menu, left: usize, cursor_y: usiz
         return;
     }
     let rows: Vec<&oxidy_core::MenuItem> = m.shown.iter().skip(m.top).take(n).map(|i| &m.items[*i]).collect();
-    let label_w = rows.iter().map(|i| width_of(&i.label)).max().unwrap_or(0).min(36);
-    let detail_w = rows.iter().map(|i| width_of(&i.detail)).max().unwrap_or(0).min(32);
+    // at most 60 columns and three fifths of the screen; the detail gives way first
+    let cap = 60.min(cv.cols * 3 / 5).max(12);
+    let label_w = rows.iter().map(|i| width_of(&i.label)).max().unwrap_or(0).min(cap.saturating_sub(5).min(30));
+    let room = cap.saturating_sub(5 + label_w + 2);
+    let detail_w = rows.iter().map(|i| width_of(&i.detail)).max().unwrap_or(0).min(room);
     let mut w = 4 + label_w + if detail_w > 0 { 2 + detail_w } else { 0 } + 1;
     w = w.min(cv.cols.saturating_sub(2));
     let left = left.min(cv.cols.saturating_sub(w));
