@@ -53,6 +53,14 @@ Servers start when a matching file opens. Oxidy looks for `rust-analyzer`, `pyri
 
 Colors come from a built-in lexer first and from the server's semantic tokens once they arrive.
 
+### Snippets, imports and commands
+
+A completion that is a snippet inserts its text and selects the first placeholder. `Tab` and `Shift-Tab` move between placeholders, typing replaces the selected one, and repeated placeholders (`$1` twice) are edited together, one extra cursor each. `${1|a,b|}` opens a menu of the choices. Snippet variables such as `TM_FILENAME` and `TM_SELECTED_TEXT` are filled in; unknown ones stay as written. The session ends when you leave Insert mode or switch buffers, and one `u` takes the whole expansion back.
+
+A completion can carry edits elsewhere. rust-analyzer's postfix completions (`v.is_empty().if`) delete the receiver and write the whole `if`, and its auto-imports add a `use` line at the top. Both are applied with the completion, as one undo step. An edit that overlaps the word being completed is dropped.
+
+A code action that only names a server command, such as typescript-language-server's "Infer function return type", runs through `workspace/executeCommand`, and the edit the server asks for is applied. `:action` lists only the commands the server says it supports. What the servers are busy with (indexing, for instance) shows in the status line.
+
 ## Project tools
 
 `:grep pattern`, `:compile` (runs the command in the output buffer, Enter on a file:line jumps there), `:gstatus`, `:gdiff`, `:gbranch`, `:oil` (a directory as a buffer), `:undotree`, `:find`.
@@ -81,7 +89,7 @@ What the editor guarantees, and how each part is checked.
 
 - **A save is whole or it did not happen.** The text goes to a temporary file next to the target, is synced, and replaces the target in one rename. Killing the process at any point leaves the old file or the new file, never half of one. Symlinks are followed. Hard links, directories you cannot create files in, and files whose owner cannot be kept are written in place after a backup copy, and restored if the write fails. Read-only files are refused until you use `:w!`.
 - **Opening a file and saving it unchanged gives the same bytes.** Invalid UTF-8 opens as Latin-1 byte for byte, UTF-16 and a UTF-8 BOM are kept, a file with mixed line endings keeps them, an empty file stays empty, and a missing final newline stays missing. Files with NUL bytes or broken UTF-16 open read-only. `:set fenc=`, `:set ff=` and `:set bomb` change the format on purpose; text that the target encoding cannot hold refuses to save.
-- **Other programs are noticed.** A buffer without edits follows its file (and `u` undoes the reload). A buffer with edits is never overwritten silently: `:w` refuses when the file changed since it was read, and `:w!` forces. `:w other.txt` refuses to replace an existing file without `!`.
+- **Other programs are noticed.** A buffer without edits follows its file (and `u` undoes the reload). A buffer with edits is never overwritten silently: `:w` refuses when the file changed since it was read, and `:w!` forces. `:w other.txt` refuses to replace an existing file without `!`. When one buffer writes a file that another buffer has open, the other one is reloaded on the next frame.
 - **Unsaved work is copied while you edit.** One second after you stop typing, and at least every ten seconds while you keep typing, each modified buffer is copied to `recovery/` in the state directory (`~/.local/state/oxidy` on Linux, `~/Library/Application Support/oxidy` on macOS; `OXIDY_STATE_DIR` overrides it). A copy is removed when the buffer is saved, undone to its saved text, or closed. `:q!` and `:bd!` move the text to a bin for seven days instead of dropping it.
 - **`:recover`** lists copies from sessions that ended without a clean exit, and from the bin. Enter or `:recover N` opens one as a modified buffer; `:w` saves it, and asks first if the file changed since. `:recover clean` removes all copies. Oxidy says on start when there is something to recover.
 - **Crashes.** A panic while handling a key is caught: the buffers are copied, the editor goes back to normal mode, and the message says so. Three panics within five seconds end the editor with exit code 70 and the copies in place. Panics are logged with a backtrace in `crash.log` in the state directory. A panic in a background thread is logged and does not stop the editor. SIGTERM, SIGHUP and SIGINT copy the buffers, restore the terminal and exit with 128 plus the signal number. A terminal that stops answering for two seconds ends the editor the same way. Closing the window with unsaved buffers is refused once; a second close within five seconds quits and leaves the copies.
@@ -95,5 +103,5 @@ Not covered: extended attributes and ACLs are not copied when a save replaces a 
 ## Known gaps
 
 - No bold font in the window.
-- Completion does not insert snippets, and code actions that only run a command are skipped.
-- Language server progress is not shown.
+- Snippet variable transforms (`${1/re/text/}`) are not applied; the placeholder is a plain mirror. `.` repeats a snippet as its default text. Placeholders are not tracked in Visual mode.
+- Tested against rust-analyzer, pyright, typescript-language-server and a scripted fake server. gopls, clangd and sourcekit-lsp are untested.

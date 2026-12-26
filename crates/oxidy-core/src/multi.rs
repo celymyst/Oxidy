@@ -33,7 +33,7 @@ impl Editor {
         self.extra_stamp = None;
     }
 
-    fn stamp(&mut self) {
+    pub(crate) fn stamp(&mut self) {
         self.extra_stamp = if self.w().extra.is_empty() {
             None
         } else {

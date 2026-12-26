@@ -347,7 +347,13 @@ impl Document {
 
     /// Where a position held at `version` is now. `None` when the text was replaced as a whole
     /// or the edits since are no longer remembered.
-    pub fn map_since(&self, version: u64, mut idx: usize) -> Option<usize> {
+    pub fn map_since(&self, version: u64, idx: usize) -> Option<usize> {
+        self.map_since_with(version, idx, false)
+    }
+
+    /// Like `map_since`. A position that text is added at stays in front of it, or with
+    /// `after` moves behind it: the end of a range that grows when typing at its end.
+    pub fn map_since_with(&self, version: u64, mut idx: usize, after: bool) -> Option<usize> {
         if version < self.shift_floor {
             return None;
         }
@@ -357,7 +363,7 @@ impl Document {
             }
             if start == end {
                 // text added at the cursor goes after it, so a cursor keeps its place
-                if idx > start {
+                if idx > start || (after && idx == start) {
                     idx += new_len;
                 }
             } else if idx >= end {

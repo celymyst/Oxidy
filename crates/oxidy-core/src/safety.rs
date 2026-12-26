@@ -122,6 +122,7 @@ impl Editor {
         self.insert = None;
         self.insert_once = None;
         self.menu = None;
+        self.snip = None;
         self.popup = None;
         self.leader = None;
         self.ctrl_w = false;

@@ -1,7 +1,7 @@
 use oxidy_core::{EditAt, Editor, Effect, MenuItem, Mode, Pos};
 
 fn item(label: &str) -> MenuItem {
-    MenuItem { label: label.into(), detail: String::new(), kind: 'f', insert: label.into(), filter: label.into() }
+    MenuItem { label: label.into(), detail: String::new(), kind: 'f', insert: label.into(), filter: label.into(), snippet: false, start: None, extra: Vec::new() }
 }
 
 fn asks(e: &mut Editor) -> bool {

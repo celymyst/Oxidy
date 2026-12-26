@@ -26,6 +26,14 @@ pub struct MenuItem {
     pub insert: String,
     /// What typing is matched against.
     pub filter: String,
+    /// `insert` is snippet source: placeholders to walk through with Tab.
+    pub snippet: bool,
+    /// Column on the cursor's line where the replaced text starts, when the server wants
+    /// more replaced than the word before the cursor: `v.len().if` becomes a whole `if`.
+    pub start: Option<usize>,
+    /// Edits elsewhere in the file that come with the item: the receiver a postfix completion
+    /// swallows, or the `use` line an auto-import adds. Positions are from when the menu opened.
+    pub extra: Vec<EditAt>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +57,33 @@ pub struct EditAt {
     pub start: Pos,
     pub end: Pos,
     pub text: String,
+}
+
+/// Turns a server edit into character offsets in `d` and the text to put there. `None` for an
+/// edit that has nothing to do. Servers see the final newline as part of the text, so an edit can
+/// end on the line after the last one; the buffer keeps that newline as a flag, not as text.
+fn resolve_edit(d: &Document, e: EditAt) -> Option<(usize, usize, String)> {
+    let lines = d.text.line_count();
+    let past_end = e.end.line >= lines && d.final_newline;
+    let start_past = e.start.line >= lines && d.final_newline;
+    let mut text = e.text;
+    if start_past && text.is_empty() {
+        return None;
+    }
+    if past_end && text.ends_with('\n') {
+        text.pop();
+    }
+    // an insert after the final newline goes on a new line in our text
+    if start_past {
+        text.insert(0, '\n');
+    }
+    let at = |p: Pos| {
+        let line = p.line.min(lines.saturating_sub(1));
+        let (start, end) = (d.text.line_start(line), d.text.line_end(line));
+        if p.line >= lines { end } else { (start + p.col).min(end) }
+    };
+    let (s, t) = (at(e.start), at(e.end));
+    Some((s.min(t), t.max(s), text))
 }
 
 fn is_word(c: char) -> bool {
@@ -79,6 +114,15 @@ impl Editor {
     /// The menu to draw, if there is one.
     pub fn menu(&self) -> Option<&Menu> {
         self.menu.as_ref()
+    }
+
+    /// What the language servers are busy with, for the status line. Empty when idle.
+    pub fn activity(&self) -> &str {
+        &self.activity
+    }
+
+    pub fn set_activity(&mut self, text: String) {
+        self.activity = text;
     }
 
     /// Lines of the hover popup, if one is open.
@@ -167,19 +211,64 @@ impl Editor {
         let Some(m) = self.menu.take() else { return };
         let pick = m.sel.unwrap_or(0);
         let Some(item) = m.shown.get(pick).map(|i| m.items[*i].clone()) else { return };
-        let cur = self.cursor();
-        let typed = cur.saturating_sub(m.anchor);
-        self.edit(m.anchor, cur, &item.insert);
-        self.set_cur(m.anchor + item.insert.chars().count());
+        let mut cur = self.cursor();
+        // where the replaced text starts: the server decides, and it may be before the word
+        let mut from = {
+            let t = self.text();
+            let ls = t.line_start(t.line_of(cur));
+            item.start.map(|c| ls + c).filter(|&p| p <= cur).unwrap_or(m.anchor)
+        };
+        let mut anchor = m.anchor;
+        let typed = cur - from;
+        let moved = self.menu_extras(item.extra, &mut from, &mut cur, &mut anchor);
+        let inserted = if item.snippet {
+            self.start_snippet(from, cur, &item.insert)
+        } else {
+            self.edit(from, cur, &item.insert);
+            self.set_cur(from + item.insert.chars().count());
+            item.insert.clone()
+        };
         if let Some(i) = &mut self.insert {
             i.start = self.wins[self.active].cursor.min(i.start);
         }
-        // a repeat with `.` types the finished word, not the key that picked it
-        if !self.replaying && self.cur_typed.len() >= typed {
+        // a repeat with `.` types the finished word, not the key that picked it. For a snippet
+        // that is the text with its placeholders filled in. Edits made elsewhere are not typing,
+        // so with those the repeat keeps the keys as they were.
+        if !self.replaying && !moved && from >= anchor && self.cur_typed.len() >= typed {
             let keep = self.cur_typed.len() - typed;
             self.cur_typed.truncate(keep);
-            self.cur_typed.extend(item.insert.chars().map(KeyEvent::ch));
+            self.cur_typed.extend(inserted.chars().map(KeyEvent::ch));
         }
+        self.snippet_typed_mark();
+    }
+
+    /// Applies the edits that come with a menu item, apart from the replacement itself. Edits that
+    /// end before `from` go first and move `from`, `cur` and `anchor` by what they add or remove.
+    /// Edits that start at or after `cur` go before them. An edit that overlaps the word is
+    /// dropped. True when anything was applied.
+    fn menu_extras(&mut self, extra: Vec<EditAt>, from: &mut usize, cur: &mut usize, anchor: &mut usize) -> bool {
+        if extra.is_empty() || self.doc().readonly {
+            return false;
+        }
+        let mut found: Vec<(usize, usize, String)> = extra.into_iter().filter_map(|e| resolve_edit(self.doc(), e)).collect();
+        found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        let (f, c) = (*from, *cur);
+        let before = found.iter().filter(|e| e.1 <= f);
+        let after = found.iter().filter(|e| e.1 > f && e.0 >= c);
+        let (mut applied, mut delta) = (false, 0isize);
+        let plan: Vec<&(usize, usize, String)> = after.chain(before).collect();
+        for (s, t, text) in plan {
+            self.edit(*s, *t, text);
+            applied = true;
+            if *t <= f {
+                delta += text.chars().count() as isize - (*t - *s) as isize;
+            }
+        }
+        let shift = |p: usize| (p as isize + delta).max(0) as usize;
+        *from = shift(*from);
+        *cur = shift(*cur);
+        *anchor = shift(*anchor);
+        applied
     }
 
     /// Keys that mean something while the menu is open. True when the key was used.
@@ -294,29 +383,9 @@ impl Editor {
         d.begin_tx(active_cursor.min(before));
         let n = edits.len();
         for e in edits {
-            let lines = d.text.line_count();
-            // Servers see the final newline as part of the text, so an edit can end on the line
-            // after the last one. The buffer keeps that newline as a flag, not as text.
-            let past_end = e.end.line >= lines && d.final_newline;
-            let start_past = e.start.line >= lines && d.final_newline;
-            let mut text = e.text;
-            if start_past && text.is_empty() {
-                continue;
+            if let Some((s, t, text)) = resolve_edit(d, e) {
+                d.replace(s, t, &text);
             }
-            if past_end && text.ends_with('\n') {
-                text.pop();
-            }
-            // an insert after the final newline goes on a new line in our text
-            if start_past {
-                text.insert(0, '\n');
-            }
-            let at = |d: &Document, p: Pos| {
-                let line = p.line.min(lines.saturating_sub(1));
-                let (start, end) = (d.text.line_start(line), d.text.line_end(line));
-                if p.line >= lines { end } else { (start + p.col).min(end) }
-            };
-            let (s, t) = (at(d, e.start), at(d, e.end));
-            d.replace(s.min(t), t.max(s), &text);
         }
         let after = d.text.len_chars();
         d.commit_tx(active_cursor.min(after));

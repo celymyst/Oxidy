@@ -354,3 +354,22 @@ fn a_journal_that_cannot_write_says_so_once() {
     e.journal_flush();
     assert!(!message(&e).contains("E514"), "reported again: {}", message(&e));
 }
+
+#[test]
+fn a_write_from_another_buffer_is_noticed_on_the_next_look_not_a_second_later() {
+    let s = Sandbox::new("sibling");
+    let f = s.file("a.txt", "old\n");
+    let mut e = s.editor();
+    e.open(&f).unwrap();
+    let _ = e.check_disk();
+    // an empty buffer that is written over the same file
+    e.feed_keys(":enew<CR>ihello<Esc>");
+    e.feed_keys(&format!(":w! {}<CR>", f.display()));
+    assert_eq!(fs::read_to_string(&f).unwrap(), "hello\n");
+    // the first buffer shows the old text until the editor looks at the disk, and the
+    // look is not held back by the check made a moment ago
+    let first = e.check_disk();
+    assert_eq!(first.reloaded.len(), 1, "the other buffer on this file is reloaded");
+    let other = e.docs.iter().find(|d| d.path.is_some() && !d.is_modified() && d.text.to_string() == "hello");
+    assert!(other.is_some());
+}

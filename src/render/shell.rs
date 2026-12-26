@@ -489,6 +489,8 @@ fn paint_pane(
         } else {
             (None, Vec::new(), None)
         };
+        // the placeholder of a snippet that Tab has arrived at
+        let placeholders = if active { core.snippet_spans(row) } else { Vec::new() };
 
         for (i, cell) in cells.iter().enumerate() {
             if i < window.left {
@@ -512,6 +514,9 @@ fn paint_pane(
                 if cell.idx >= s && cell.idx < e {
                     back = selection_bg;
                 }
+            }
+            if placeholders.iter().any(|&(s, e)| cell.idx >= s && cell.idx < e) {
+                back = selection_bg;
             }
             cv.grid.cells[y][text_x + sc] = RenderCell { ch: cell.ch, style: st(text_color, back), transparent: false };
         }
@@ -594,6 +599,7 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
     let branch = (if editor.branch.is_empty() { String::new() } else { format!(" {} ", editor.branch) }, st(TEXT_DIM, BAR));
 
     let (errors, warns) = core.diagnostic_counts();
+    let activity = (if core.activity().is_empty() { String::new() } else { format!(" {} ", core.activity()) }, st(TEXT_DIM, BAR));
     let warn_chip = (if errors > 0 { format!("E:{errors} ") } else { String::new() }, st(RED, BAR));
     let warnings = (if warns > 0 { format!("W:{warns} ") } else { String::new() }, st(AMBER, BAR));
     let lang = (format!(" {} ", status.language), st(TEXT_BAR, BAR));
@@ -606,8 +612,8 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
 
     // drop pieces, least important first, until the line fits
     let mut left: Segs = vec![mode_chip, path_chip, branch];
-    let mut right: Segs = vec![warn_chip, warnings, lang, enc, pos, pct];
-    let drop_order_right = [3usize, 2, 0, 1, 5];
+    let mut right: Segs = vec![activity, warn_chip, warnings, lang, enc, pos, pct];
+    let drop_order_right = [4usize, 3, 0, 1, 2, 6];
     let mut drops = drop_order_right.iter();
     loop {
         let total = segs_width(&left) + segs_width(&right);

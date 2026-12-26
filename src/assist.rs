@@ -37,6 +37,8 @@ pub struct Assist {
     /// Where the last completion request came from: document, line.
     completing: Option<(usize, usize)>,
     actions: Vec<Action>,
+    /// The file the actions in the list were asked for; a command goes to the server of that file.
+    actions_for: Option<PathBuf>,
 }
 
 fn kind_letter(kind: u8) -> char {
@@ -283,7 +285,7 @@ impl Assist {
                 if self.doc_for(ed, &path) != Some(doc) {
                     return;
                 }
-                let items: Vec<MenuItem> = items.into_iter().take(400).map(menu_item).collect();
+                let items: Vec<MenuItem> = items.into_iter().take(400).map(|i| self.menu_item(ed, &path, doc, line, i)).collect();
                 ed.core.set_completion(doc, line, items);
             }
             Event::Format { path, edits } => {
@@ -307,6 +309,18 @@ impl Assist {
                     if names == 1 { "" } else { "s" }
                 ));
             }
+            Event::ApplyEdit { label, files } => {
+                let names = files.len();
+                let n = self.apply(ed, files);
+                let what = if label.is_empty() { "language server".to_string() } else { label };
+                ed.core.set_message(format!(
+                    "{what}: {n} change{} in {names} file{}, not saved yet",
+                    if n == 1 { "" } else { "s" },
+                    if names == 1 { "" } else { "s" }
+                ));
+            }
+            Event::CommandDone(title) => ed.core.set_message(format!("{title}: done")),
+            Event::Progress(text) => ed.core.set_activity(text),
             Event::Actions(list) => {
                 if list.is_empty() {
                     ed.core.set_message("No code actions here");
@@ -317,6 +331,23 @@ impl Assist {
                 ed.core.show_output("*actions*", OutKind::Actions, None, &text);
             }
         }
+    }
+
+    /// A menu item for a server's completion. Its edit starts at a column, when it is on the line
+    /// the menu was asked for.
+    fn menu_item(&self, ed: &Editor, path: &Path, _doc: usize, line: usize, i: Item) -> MenuItem {
+        let start = i
+            .edit
+            .as_ref()
+            .map(|e| self.to_core(ed, path, e.range.start))
+            .filter(|p| p.line == line)
+            .map(|p| p.col);
+        let extra = i
+            .extra
+            .iter()
+            .map(|e| EditAt { start: self.to_core(ed, path, e.range.start), end: self.to_core(ed, path, e.range.end), text: e.new_text.clone() })
+            .collect();
+        MenuItem { label: i.label, detail: i.detail, kind: kind_letter(i.kind), insert: i.insert, filter: i.filter, snippet: i.snippet, start, extra }
     }
 
     fn show_places(&mut self, ed: &mut Editor, places: Vec<Place>) {
@@ -377,7 +408,17 @@ impl Assist {
             match n.checked_sub(1).and_then(|i| self.actions.get(i)).cloned() {
                 Some(a) => {
                     let edits = self.apply(ed, a.edits);
-                    ed.core.set_message(format!("{}: {edits} change{}", a.title, if edits == 1 { "" } else { "s" }));
+                    let mut note = format!("{}: {edits} change{}", a.title, if edits == 1 { "" } else { "s" });
+                    if let Some(c) = &a.command {
+                        match self.actions_for.clone() {
+                            Some(abs) if self.hub.is_open(&abs) => {
+                                self.hub.execute_command(&abs, &a.title, c);
+                                note = format!("{}: running", a.title);
+                            }
+                            _ => note.push_str(", but the command could not be sent"),
+                        }
+                    }
+                    ed.core.set_message(note);
                 }
                 None => ed.core.report_error("No such action"),
             }
@@ -443,7 +484,10 @@ impl Assist {
                     self.hub.rename(&abs, at, arg);
                 }
             }
-            "action" => self.hub.code_actions(&abs, hub::Range { start: at, end: at }),
+            "action" => {
+                self.actions_for = Some(abs.clone());
+                self.hub.code_actions(&abs, hub::Range { start: at, end: at });
+            }
             _ => {}
         }
         true
@@ -462,9 +506,6 @@ impl Assist {
     }
 }
 
-fn menu_item(i: Item) -> MenuItem {
-    MenuItem { label: i.label, detail: i.detail, kind: kind_letter(i.kind), insert: i.insert, filter: i.filter }
-}
 
 #[cfg(test)]
 mod tests {
@@ -586,6 +627,45 @@ mod tests {
             r.command(name, rest);
         }
         assert!(r.ed.core.docs[0].text.to_string().starts_with("// fixed\nfn x()"));
+    }
+
+    #[test]
+    fn a_snippet_from_the_server_walks_through_its_stops() {
+        let Some(mut r) = rig("snippet") else { return };
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ed.core.feed_keys("Asn");
+        r.command("complete", "");
+        r.until("menu", |e| e.core.menu().is_some());
+        r.ed.core.feed_keys("<Tab>");
+        assert_eq!(r.ed.core.text().to_string(), "fn x() {}snip(a, b)");
+        assert!(r.ed.core.snippet_active());
+        r.ed.core.feed_keys("X<Tab>Y<Tab>Z");
+        assert_eq!(r.ed.core.text().to_string(), "fn x() {}snip(X, Y)Z");
+    }
+
+    #[test]
+    fn a_completion_that_deletes_text_elsewhere_does_both() {
+        let Some(mut r) = rig("snippet") else { return };
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ed.core.feed_keys("Apf");
+        r.command("complete", "");
+        r.until("menu", |e| e.core.menu().is_some());
+        r.ed.core.feed_keys("<Tab>");
+        assert_eq!(r.ed.core.text().to_string(), "wrap()");
+        assert_eq!(r.ed.core.cursor(), 5);
+        r.ed.core.feed_keys("<Esc>u");
+        assert_eq!(r.ed.core.text().to_string(), "fn x() {}");
+    }
+
+    #[test]
+    fn a_code_action_that_is_a_server_command_runs_there_and_its_edit_is_applied() {
+        let Some(mut r) = rig("command") else { return };
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.command("action", "");
+        r.until("action list", |e| e.core.docs.iter().any(|d| d.label.as_deref() == Some("*actions*")));
+        // the second line runs a command; the edit comes back as a request from the server
+        r.command("actionrun", "2");
+        r.until("the edit of the command", |e| e.core.docs[0].text.to_string().starts_with("// by command\nfn x()"));
     }
 
     #[test]

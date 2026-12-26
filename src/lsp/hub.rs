@@ -66,12 +66,25 @@ pub struct Item {
     pub sort: String,
     /// An edit that replaces a different range than the word, when the server gave one.
     pub edit: Option<TextEdit>,
+    /// `insert` is a snippet, with placeholders.
+    pub snippet: bool,
+    /// Edits elsewhere that go with the item: an import, or the receiver of a postfix completion.
+    pub extra: Vec<TextEdit>,
+}
+
+/// A command the server runs itself, through `workspace/executeCommand`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerCommand {
+    pub command: String,
+    pub arguments: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub title: String,
     pub edits: Vec<FileEdit>,
+    /// Run after the edits, when there are any.
+    pub command: Option<ServerCommand>,
 }
 
 #[derive(Debug)]
@@ -86,6 +99,12 @@ pub enum Event {
     Format { path: PathBuf, edits: Vec<TextEdit> },
     Rename(Vec<FileEdit>),
     Actions(Vec<Action>),
+    /// The server asks for edits, usually while it runs a command.
+    ApplyEdit { label: String, files: Vec<FileEdit> },
+    /// A command that was sent with `execute_command` finished.
+    CommandDone(String),
+    /// What the servers are busy with, for the status line. Empty when they are idle.
+    Progress(String),
     /// A server finished starting.
     Ready(String),
     /// Something to show to the user as an error.
@@ -101,6 +120,7 @@ enum Pending {
     Format(PathBuf),
     Rename,
     Actions,
+    Command(String),
 }
 
 struct Server {
@@ -113,6 +133,14 @@ struct Server {
     /// Messages that wait for the handshake to finish.
     queue: Vec<String>,
     root: PathBuf,
+}
+
+struct Busy {
+    title: String,
+    message: String,
+    percent: Option<u64>,
+    /// Newer work is shown first.
+    order: u64,
 }
 
 struct DocInfo {
@@ -128,6 +156,9 @@ pub struct Hub {
     docs: HashMap<PathBuf, DocInfo>,
     /// The problems each file has, as the server sent them, for code action requests.
     raw_diags: HashMap<PathBuf, Vec<Value>>,
+    /// Work the servers report: (server, token) to what it is and when it started.
+    busy: HashMap<(String, String), Busy>,
+    busy_text: String,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     events: VecDeque<Event>,
@@ -289,6 +320,18 @@ fn parse_workspace_edit(v: &Value) -> Vec<FileEdit> {
     out
 }
 
+/// The command of a code action, which is either a `Command` itself or the `command` field of a `CodeAction`.
+fn parse_command(v: &Value) -> Option<ServerCommand> {
+    match &v["command"] {
+        Value::String(c) => Some(ServerCommand { command: c.clone(), arguments: v["arguments"].as_array().cloned().unwrap_or_default() }),
+        Value::Object(o) => Some(ServerCommand {
+            command: o.get("command")?.as_str()?.to_string(),
+            arguments: o.get("arguments").and_then(|a| a.as_array()).cloned().unwrap_or_default(),
+        }),
+        _ => None,
+    }
+}
+
 fn parse_place(v: &Value) -> Option<Place> {
     // Location has "uri" and "range"; LocationLink has "targetUri" and "targetSelectionRange"
     let (uri, range) = match v.get("targetUri") {
@@ -440,13 +483,14 @@ impl Hub {
                     "workspaceFolders": [{"uri": uri, "name": name}],
                     "capabilities": {
                         "general": {"positionEncodings": ["utf-16"]},
-                        "workspace": {"workspaceFolders": true, "configuration": false, "applyEdit": false},
+                        "workspace": {"workspaceFolders": true, "configuration": false, "applyEdit": true, "executeCommand": {}},
+                        "window": {"workDoneProgress": true},
                         "textDocument": {
                             "synchronization": {"didSave": true},
                             "publishDiagnostics": {"relatedInformation": false},
                             "hover": {"contentFormat": ["plaintext", "markdown"]},
                             "definition": {"linkSupport": true},
-                            "completion": {"completionItem": {"snippetSupport": false, "documentationFormat": ["plaintext"]}},
+                            "completion": {"completionItem": {"snippetSupport": true, "documentationFormat": ["plaintext"]}},
                             "rename": {"prepareSupport": false},
                             "formatting": {},
                             "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": [
@@ -546,6 +590,17 @@ impl Hub {
     }
 
     pub fn semantic_tokens(&mut self, path: &Path) {
+        // colors are asked for on every change; a server without them is not an error to report
+        let supported = self
+            .docs
+            .get(path)
+            .and_then(|d| self.servers.get(&d.server))
+            .map(|s| !s.ready || capability(&s.caps, "textDocument/semanticTokens/full"))
+            .unwrap_or(false);
+        if !supported {
+            self.events.push_back(Event::SemanticFailed(path.to_path_buf()));
+            return;
+        }
         self.request(path, "textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri_of(path)}}), Pending::Semantic(path.to_path_buf()));
     }
 
@@ -604,6 +659,16 @@ impl Hub {
         );
     }
 
+    /// Asks the server that serves `path` to run one of its commands.
+    pub fn execute_command(&mut self, path: &Path, title: &str, command: &ServerCommand) {
+        self.request(
+            path,
+            "workspace/executeCommand",
+            json!({"command": command.command, "arguments": command.arguments}),
+            Pending::Command(title.to_string()),
+        );
+    }
+
     /// Collects what the servers sent since the last call.
     pub fn poll(&mut self) -> Vec<Event> {
         let keys: Vec<String> = self.servers.keys().cloned().collect();
@@ -617,6 +682,8 @@ impl Hub {
                         self.docs.retain(|_, d| d.server != key);
                         self.pending.retain(|_, p| !matches!(p, Pending::Init(k) if *k == key));
                         self.failed.insert(key.clone());
+                        self.busy.retain(|(server, _), _| *server != key);
+                        self.show_busy();
                         self.events.push_back(Event::Error(format!("{name} stopped")));
                         break;
                     }
@@ -643,7 +710,16 @@ impl Hub {
                         let root = self.servers.get(key).map(|s| s.root.clone()).unwrap_or_default();
                         json!([{"uri": uri_of(&root), "name": ""}])
                     }
-                    "workspace/applyEdit" => json!({"applied": false}),
+                    "workspace/applyEdit" => {
+                        let files = parse_workspace_edit(&msg["params"]["edit"]);
+                        if files.is_empty() {
+                            json!({"applied": false, "failureReason": "nothing to change"})
+                        } else {
+                            let label = msg["params"]["label"].as_str().unwrap_or("").to_string();
+                            self.events.push_back(Event::ApplyEdit { label, files });
+                            json!({"applied": true})
+                        }
+                    }
                     _ => Value::Null,
                 };
                 self.send(key, json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -669,6 +745,7 @@ impl Hub {
                         .unwrap_or_default();
                     self.events.push_back(Event::Diagnostics { path, items });
                 }
+                "$/progress" => self.progress(key, &msg["params"]),
                 "window/showMessage" if msg["params"]["type"].as_u64() == Some(1) => {
                     if let Some(m) = msg["params"]["message"].as_str() {
                         self.events.push_back(Event::Error(m.lines().next().unwrap_or("").to_string()));
@@ -698,6 +775,71 @@ impl Hub {
                 self.answer(key, kind, &msg["result"]);
             }
             _ => {}
+        }
+    }
+
+    /// `$/progress`: work a server reports, with a title, a message and a percentage.
+    fn progress(&mut self, key: &str, params: &Value) {
+        let token = match &params["token"] {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return,
+        };
+        let v = &params["value"];
+        let id = (key.to_string(), token);
+        match v["kind"].as_str() {
+            Some("begin") => {
+                self.next_id += 1;
+                let order = self.next_id;
+                self.busy.insert(
+                    id,
+                    Busy {
+                        title: v["title"].as_str().unwrap_or("").to_string(),
+                        message: v["message"].as_str().unwrap_or("").to_string(),
+                        percent: v["percentage"].as_u64(),
+                        order,
+                    },
+                );
+            }
+            Some("report") => {
+                if let Some(b) = self.busy.get_mut(&id) {
+                    if let Some(m) = v["message"].as_str() {
+                        b.message = m.to_string();
+                    }
+                    if let Some(p) = v["percentage"].as_u64() {
+                        b.percent = Some(p);
+                    }
+                }
+            }
+            Some("end") => {
+                self.busy.remove(&id);
+            }
+            _ => return,
+        }
+        self.show_busy();
+    }
+
+    /// Sends the line for the status bar when it differs from the last one.
+    fn show_busy(&mut self) {
+        let text = self
+            .busy
+            .values()
+            .max_by_key(|b| b.order)
+            .map(|b| {
+                let mut t = b.title.clone();
+                if !b.message.is_empty() {
+                    t.push(' ');
+                    t.push_str(&b.message);
+                }
+                if let Some(p) = b.percent {
+                    t.push_str(&format!(" {p}%"));
+                }
+                t.trim().to_string()
+            })
+            .unwrap_or_default();
+        if text != self.busy_text {
+            self.busy_text = text.clone();
+            self.events.push_back(Event::Progress(text));
         }
     }
 
@@ -754,8 +896,8 @@ impl Hub {
                             .filter_map(|c| {
                                 let label = c["label"].as_str()?.to_string();
                                 let edit = c.get("textEdit").and_then(|t| {
-                                    // an InsertReplaceEdit has "insert" and "replace" ranges
-                                    let range = t.get("range").or_else(|| t.get("replace"))?;
+                                    // an InsertReplaceEdit has "insert" and "replace" ranges; the insert range ends at the cursor
+                                    let range = t.get("range").or_else(|| t.get("insert"))?;
                                     Some(TextEdit { range: parse_range(range), new_text: t["newText"].as_str()?.to_string() })
                                 });
                                 let insert = edit
@@ -771,6 +913,8 @@ impl Hub {
                                     label,
                                     insert,
                                     edit,
+                                    snippet: c["insertTextFormat"].as_u64() == Some(2),
+                                    extra: parse_edits(&c["additionalTextEdits"]),
                                 })
                             })
                             .collect()
@@ -786,23 +930,31 @@ impl Hub {
                 self.events.push_back(Event::Rename(parse_workspace_edit(result)));
             }
             Pending::Actions => {
+                let known: Option<Vec<String>> = self
+                    .servers
+                    .get(key)
+                    .and_then(|s| s.caps["executeCommandProvider"]["commands"].as_array())
+                    .map(|a| a.iter().filter_map(|c| c.as_str().map(|s| s.to_string())).collect());
                 let actions = result
                     .as_array()
                     .map(|a| {
                         a.iter()
                             .filter_map(|c| {
-                                let edit = c.get("edit")?;
-                                let edits = parse_workspace_edit(edit);
-                                if edits.is_empty() {
+                                let edits = c.get("edit").map(parse_workspace_edit).unwrap_or_default();
+                                // a command is the server's to run only when it says so; the others
+                                // belong to an editor extension and fail when sent to the server
+                                let command = parse_command(c).filter(|cmd| known.as_ref().is_some_and(|k| k.contains(&cmd.command)));
+                                if edits.is_empty() && command.is_none() {
                                     return None;
                                 }
-                                Some(Action { title: c["title"].as_str()?.to_string(), edits })
+                                Some(Action { title: c["title"].as_str()?.to_string(), edits, command })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
                 self.events.push_back(Event::Actions(actions));
             }
+            Pending::Command(title) => self.events.push_back(Event::CommandDone(title)),
         }
     }
 
@@ -839,6 +991,7 @@ fn capability(caps: &Value, method: &str) -> bool {
         "textDocument/rename" => "renameProvider",
         "textDocument/codeAction" => "codeActionProvider",
         "textDocument/semanticTokens/full" => "semanticTokensProvider",
+        "workspace/executeCommand" => "executeCommandProvider",
         _ => return true,
     };
     let v = &caps[key];
@@ -1003,8 +1156,13 @@ mod tests {
         hub.completion(&file, Pos { line: 0, col: 0 });
         let items = wait_for(&mut hub, |e| if let Event::Completion { items, .. } = e { Some(items.clone()) } else { None });
         let labels: Vec<_> = items.iter().map(|i| (i.label.as_str(), i.insert.as_str())).collect();
-        assert_eq!(labels, vec![("alpha", "alpha_x"), ("beta", "beta")]);
+        assert_eq!(labels, vec![("alpha", "alpha_x"), ("beta", "beta"), ("snippet", "snip(${1:a}, ${2:b})"), ("pf", "wrap($0)")]);
         assert_eq!(items[1].detail, "fn()");
+        assert!(!items[0].snippet && items[2].snippet);
+        // the edit that goes with an item comes along
+        assert!(items[0].extra.is_empty());
+        assert_eq!(items[3].extra.len(), 1);
+        assert_eq!(items[3].extra[0].range, Range { start: Pos { line: 0, col: 0 }, end: Pos { line: 0, col: 9 } });
     }
 
     #[test]
@@ -1026,10 +1184,82 @@ mod tests {
 
         hub.code_actions(&file, Range::default());
         let actions = wait_for(&mut hub, |e| if let Event::Actions(a) = e { Some(a.clone()) } else { None });
-        // the action that only runs a command has no edit, so it is left out
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].title, "Fix it");
+        // a command the server lists stays; one it does not list, and an action with neither
+        // an edit nor a command, are left out
+        let titles: Vec<_> = actions.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(titles, vec!["Fix it", "Run a command"]);
         assert_eq!(actions[0].edits[0].edits[0].new_text, "// fixed\n");
+        assert!(actions[0].command.is_none());
+        let cmd = actions[1].command.as_ref().unwrap();
+        assert_eq!(cmd.command, "do");
+        assert_eq!(cmd.arguments, vec![json!(uri_of(&file))]);
+        assert!(actions[1].edits.is_empty());
+    }
+
+    /// Everything that arrives until `done` says the events so far are enough.
+    fn collect_until(hub: &mut Hub, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut all = Vec::new();
+        while Instant::now() < end {
+            all.extend(hub.poll());
+            if done(&all) {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the expected events did not arrive in 5 seconds: {all:?}");
+    }
+
+    #[test]
+    fn a_command_runs_on_the_server_and_the_edit_it_asks_for_comes_back() {
+        if !python_available() {
+            return;
+        }
+        let (mut hub, dir, file, cfg) = setup("command");
+        hub.open(&file, "fn x() {}\n", &dir, &cfg);
+        hub.code_actions(&file, Range::default());
+        let actions = wait_for(&mut hub, |e| if let Event::Actions(a) = e { Some(a.clone()) } else { None });
+        let run = &actions[1];
+        hub.execute_command(&file, &run.title, run.command.as_ref().unwrap());
+        let events = collect_until(&mut hub, |ev| {
+            ev.iter().any(|e| matches!(e, Event::CommandDone(_))) && ev.iter().any(|e| matches!(e, Event::Error(m) if m.starts_with("edit ")))
+        });
+        let apply = events.iter().find_map(|e| if let Event::ApplyEdit { label, files } = e { Some((label.clone(), files.clone())) } else { None });
+        let (label, files) = apply.expect("the server asked for an edit");
+        assert_eq!(label, "Do it");
+        assert_eq!(files[0].path, file);
+        assert_eq!(files[0].edits[0].new_text, "// by command\n");
+        // the server was told the edit was taken
+        assert!(events.iter().any(|e| matches!(e, Event::Error(m) if m == "edit applied")));
+        let done = events.iter().find_map(|e| if let Event::CommandDone(t) = e { Some(t.clone()) } else { None });
+        assert_eq!(done.as_deref(), Some("Run a command"));
+    }
+
+    #[test]
+    fn a_server_without_colors_is_not_an_error() {
+        if !python_available() {
+            return;
+        }
+        let (mut hub, dir, file, _) = setup("notokens");
+        let mut cfg = HashMap::new();
+        cfg.insert("zz".to_string(), LspConfig { extensions: vec![], command: "python3".into(), args: vec![FAKE.into(), "--no-tokens".into()] });
+        hub.open(&file, "fn x() {}\n", &dir, &cfg);
+        wait_for(&mut hub, |e| matches!(e, Event::Ready(_)).then_some(()));
+        hub.semantic_tokens(&file);
+        let events = collect_until(&mut hub, |ev| ev.iter().any(|e| matches!(e, Event::SemanticFailed(_))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Error(m) if m.contains("does not support"))), "{events:?}");
+    }
+
+    #[test]
+    fn progress_is_reported_and_clears_when_the_work_ends() {
+        if !python_available() {
+            return;
+        }
+        let (mut hub, dir, file, cfg) = setup("progress");
+        hub.open(&file, "fn x() {}\n", &dir, &cfg);
+        let events = collect_until(&mut hub, |ev| ev.iter().any(|e| matches!(e, Event::Progress(t) if t.is_empty())));
+        let texts: Vec<String> = events.iter().filter_map(|e| if let Event::Progress(t) = e { Some(t.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["Indexing 1/2 50%", "Indexing 2/2 100%", ""]);
     }
 
     #[test]

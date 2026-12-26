@@ -222,6 +222,8 @@ pub struct Editor {
     /// After Ctrl-o in insert mode: go back to insert once one command ran.
     pub(crate) insert_once: Option<OnceState>,
     pub(crate) menu: Option<crate::assist::Menu>,
+    pub(crate) snip: Option<crate::snipsession::SnipSession>,
+    pub(crate) activity: String,
     pub(crate) popup: Option<Vec<String>>,
     /// A language server serves the active file.
     pub(crate) assist: bool,
@@ -315,6 +317,8 @@ impl Editor {
             files_cache: std::cell::RefCell::new(None),
             insert_once: None,
             menu: None,
+            snip: None,
+            activity: String::new(),
             popup: None,
             assist: false,
             complete_pending: false,
@@ -599,6 +603,7 @@ impl Editor {
         }
         self.clamp_cursor();
         self.clamp_extras();
+        self.snip_after_key();
         self.ensure_visible();
         self.finish_insert_once();
         if self.area.0 > 0 {
@@ -969,6 +974,9 @@ impl Editor {
     }
 
     pub(crate) fn insert_key(&mut self, ev: KeyEvent) {
+        if self.snip_key(ev) {
+            return;
+        }
         if self.multi_insert_key(ev) {
             return;
         }

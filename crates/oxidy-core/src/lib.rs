@@ -27,6 +27,8 @@ mod ops;
 pub mod complete;
 mod ide;
 pub mod assist;
+pub mod snippet;
+mod snipsession;
 mod multi;
 pub mod layout;
 pub mod leader;

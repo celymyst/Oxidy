@@ -263,7 +263,11 @@ impl Editor {
                     if self.docs[i].path.is_some() && self.docs[i].is_modified() {
                         let saved = if bang { self.docs[i].save_force() } else { self.docs[i].save() };
                         match saved {
-                            Ok(()) => self.effects.push_back(Effect::Saved(i)),
+                            Ok(()) => {
+                                // another buffer on this file is out of date now: look at once
+                                self.disk_check = None;
+                                self.effects.push_back(Effect::Saved(i));
+                            }
                             Err(e) => {
                                 ok = false;
                                 let name = self.docs[i].name();
@@ -374,6 +378,9 @@ impl Editor {
                 let bytes = d.to_file_bytes().map(|b| b.len()).unwrap_or(0);
                 let msg = format!("\"{}\" {}L, {}B written", d.name(), lines, bytes);
                 self.set_message(msg);
+                // another buffer on this file is out of date now: the next frame looks at the
+                // disk instead of waiting out the rest of the second
+                self.disk_check = None;
                 self.effects.push_back(Effect::Saved(di));
                 if quit {
                     self.effects.push_back(Effect::Quit { force: bang });

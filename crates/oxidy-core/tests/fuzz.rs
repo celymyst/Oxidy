@@ -49,6 +49,8 @@ enum Step {
     Tick,
     Flush,
     Paste(String),
+    /// A completion menu with one snippet, accepted at once when Insert mode allows it.
+    Snippet(String),
 }
 
 const NORMAL: &[&str] = &[
@@ -63,8 +65,24 @@ const NORMAL: &[&str] = &[
     "<PageDown>", "<C-w>", "<C-u>", "<C-h>", "<C-v>", "<C-g>", "<C-l>", "<C-c>", "<C-z>", "<C-k>", "<C-j>", "<C-m>", "<C-t>", "<C-p>",
     " ", "é", "日", "😀", "\t", "ab", "cd", "foo", "(", ")", "{", "}", "[", "]", "\"", "'", "<", ">", "/", "?", ":", ";", "!", "@", "#", "$", "%", "^",
     "&", "*", "-", "_", "+", "=", "|", "\\", "~", "`",
-    "<A-n>", "<C-Down>", "<C-Up>", "<A-n>cwX<Esc>", "<C-n>yiw", "<C-n>yiwp", "d/a<CR>", "d?e<CR>", "c/o<CR>x<Esc>", "y/a<CR>", ".", "2d/e<CR>",
+    "<S-Tab>", "<Tab>", "<S-Tab><S-Tab>", "<A-n>", "<C-Down>", "<C-Up>", "<A-n>cwX<Esc>", "<C-n>yiw", "<C-n>yiwp", "d/a<CR>", "d?e<CR>", "c/o<CR>x<Esc>", "y/a<CR>", ".", "2d/e<CR>",
     "\"+yy", "\"+yiw", "\"+p", "\"*P", "\"+dd", "yis", "dis", "das", "cis", "cit", "vit", "vat", "d2it", "d2as", "'a", "`a", "ma",
+];
+
+/// Snippet sources for the completion menu.
+const SNIPPETS: &[&str] = &[
+    "fn ${1:name}(${2:args}) {\n\t$0\n}",
+    "${1:x} = $1;",
+    "$1 and ${1:y}",
+    "${1|a,b,c|} ${2:z}$0",
+    "${1:foo ${2:bar}} $2",
+    "$TM_FILENAME ${UNKNOWN:fallback} $1",
+    "${1",
+    "$",
+    "${3:c}${2:b}${1:a}",
+    "\n\n$1\n",
+    "日本語${1:é}😀$1",
+    "",
 ];
 
 /// Text that arrives as one paste.
@@ -152,7 +170,8 @@ fn gen_steps(rng: &mut Rng, root: &Path, files: &[(PathBuf, Vec<u8>)], with_exte
             65..=82 => Step::Keys(rng.pick(EX).to_string()),
             83..=88 => Step::Keys(rng.pick(&named).clone()),
             89..=90 => Step::Tick,
-            91..=92 => Step::Paste(rng.pick(PASTES).to_string()),
+            91 => Step::Paste(rng.pick(PASTES).to_string()),
+            92 => Step::Snippet(rng.pick(SNIPPETS).to_string()),
             93..=94 => Step::Flush,
             _ if with_external => {
                 let (p, _) = rng.pick(files);
@@ -187,6 +206,28 @@ fn run(e: &mut Editor, step: &Step) {
         }
         Step::Flush => e.journal_flush(),
         Step::Paste(t) => e.paste_text(t),
+        Step::Snippet(src) => {
+            if e.mode() == Mode::Normal {
+                e.feed_keys("i");
+            }
+            let doc = e.docs.iter().position(|d| std::ptr::eq(d, e.doc()));
+            if let Some(doc) = doc {
+                let line = e.cursor_pos().line;
+                // edits that come with the item, from the snippet's length: none, a range that may
+                // run off the end, an insert at the top, or a deletion across two lines
+                let n = src.len();
+                let at = |line: usize, col: usize| Pos { line, col };
+                let extra = match n % 4 {
+                    0 => Vec::new(),
+                    1 => vec![EditAt { start: at(n % 6, n % 9), end: at(n % 6 + n % 3, (n * 3) % 11), text: "x\n".into() }],
+                    2 => vec![EditAt { start: at(0, 0), end: at(0, 0), text: "import\n".into() }],
+                    _ => vec![EditAt { start: at(0, 0), end: at(1, 5), text: String::new() }],
+                };
+                let item = MenuItem { label: "s".into(), detail: String::new(), kind: 's', insert: src.clone(), filter: "s".into(), snippet: true, start: None, extra };
+                e.set_completion(doc, line, vec![item]);
+                e.feed_keys("<Tab>");
+            }
+        }
     }
 }
 
@@ -200,6 +241,7 @@ fn describe(steps: &[Step], upto: usize) -> String {
             Step::Tick => "tick".into(),
             Step::Flush => "flush".into(),
             Step::Paste(t) => format!("paste {t:?}"),
+            Step::Snippet(t) => format!("snippet {t:?}"),
         })
         .collect::<Vec<_>>()
         .join("\n  ")
@@ -211,7 +253,9 @@ struct Unsaved {
 }
 
 /// An unmodified buffer is exactly what is on disk, when this editor is the only writer.
-fn saved_means_saved(e: &Editor) -> Option<String> {
+fn saved_means_saved(e: &mut Editor) -> Option<String> {
+    // the app looks at the disk every frame, and right after its own writes
+    e.check_disk();
     for d in &e.docs {
         if !matches!(d.kind, DocKind::File) || d.protect.is_some() || d.is_modified() || d.conflict {
             continue;
@@ -298,7 +342,7 @@ fn run_sequence(base: &Path, steps: &[Step], with_external: bool) -> Option<Stri
         Ok(()) => {
             let checked = catch_unwind(AssertUnwindSafe(|| {
                 if !with_external {
-                    if let Some(why) = saved_means_saved(&e) {
+                    if let Some(why) = saved_means_saved(&mut e) {
                         return Some(why);
                     }
                 }
