@@ -64,6 +64,8 @@ pub struct Document {
     pub last_top: usize,
     tree: UndoTree,
     tx: Option<Tx>,
+    /// While set, `commit_tx` leaves the transaction open so several commands make one undo step.
+    pub(crate) hold: bool,
     saved: usize,
     changes: Vec<TextChange>,
 }
@@ -95,6 +97,7 @@ impl Document {
             last_top: 0,
             tree: UndoTree::new(),
             tx: None,
+            hold: false,
             saved: 0,
             changes: Vec::new(),
         }
@@ -226,6 +229,9 @@ impl Document {
 
     /// Close the open transaction. Returns true if it held any edits.
     pub fn commit_tx(&mut self, cursor: usize) -> bool {
+        if self.hold {
+            return false;
+        }
         match self.tx.take() {
             Some(tx) if !tx.edits.is_empty() => {
                 self.tree.push(tx.edits, tx.before, cursor);

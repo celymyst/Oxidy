@@ -21,6 +21,7 @@ mod ops;
 pub mod complete;
 mod ide;
 pub mod assist;
+mod multi;
 pub mod layout;
 pub mod leader;
 pub mod shell;

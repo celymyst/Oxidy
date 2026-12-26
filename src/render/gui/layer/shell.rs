@@ -250,6 +250,19 @@ impl ShellLayer {
             }
         }
 
+        if let Some(c) = &frame.cursor {
+            let color = linear(Color::Rgb { r: c.rgb.0, g: c.rgb.1, b: c.rgb.2 });
+            for &(col, row) in &frame.extras {
+                let (col, row) = (col as usize, row as usize);
+                let (x0, y0) = (cx(col), row as f32 * lh);
+                match c.style {
+                    CursorStyle::Bar => rects.push(Rect::flat(x0, y0 + 2.0, x0 + 2.0, y0 + lh - 2.0, color)),
+                    CursorStyle::Underline => rects.push(Rect::flat(x0, y0 + lh - 4.0, cx(col + 1), y0 + lh - 2.0, color)),
+                    CursorStyle::Block => {}
+                }
+            }
+        }
+
         let bytes = rects_to_bytes(&rects, surface);
         self.vertex_count = (bytes.len() / (FLOATS_PER_VERTEX * std::mem::size_of::<f32>())) as u32;
         if !bytes.is_empty() {

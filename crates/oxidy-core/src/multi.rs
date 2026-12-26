@@ -1,0 +1,354 @@
+//! Several cursors. The window's own cursor is the primary one; the others sit in
+//! `Window::extra`. A command runs once per cursor, from the last position to the first,
+//! so an edit never moves a cursor that has not been handled yet. The whole command is
+//! one undo step.
+
+use std::collections::HashSet;
+
+use crate::cmd::*;
+use crate::editor::*;
+use crate::key::{Key, KeyEvent};
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl Editor {
+    /// The extra cursors of a window, as character indexes in ascending order.
+    pub fn window_extras(&self, win: usize) -> &[usize] {
+        &self.wins[win].extra
+    }
+
+    /// How many cursors the current window has.
+    pub fn cursor_count(&self) -> usize {
+        1 + self.w().extra.len()
+    }
+
+    /// Back to one cursor.
+    pub fn clear_cursors(&mut self) {
+        for w in &mut self.wins {
+            w.extra.clear();
+        }
+        self.extra_stamp = None;
+    }
+
+    fn stamp(&mut self) {
+        self.extra_stamp = if self.w().extra.is_empty() {
+            None
+        } else {
+            Some((self.active, self.w().doc, self.doc().version))
+        };
+    }
+
+    /// The extra cursors belong to one window and one version of its text. Anything else
+    /// that changed the text, or moved to another window, leaves them in the wrong place.
+    pub(crate) fn check_extras(&mut self) {
+        if self.wins.iter().all(|w| w.extra.is_empty()) {
+            return;
+        }
+        let now = (self.active, self.w().doc, self.doc().version);
+        if self.extra_stamp != Some(now) {
+            self.clear_cursors();
+        }
+    }
+
+    /// Keeps the extra cursors on real characters, apart from each other and from the primary.
+    pub(crate) fn clamp_extras(&mut self) {
+        if self.w().extra.is_empty() {
+            return;
+        }
+        let insertish = matches!(self.mode, Mode::Insert | Mode::Replace);
+        let primary = self.cursor();
+        let t = self.text();
+        let len = t.len_chars();
+        let mut v: Vec<usize> = self
+            .w()
+            .extra
+            .iter()
+            .map(|&p| {
+                let p = p.min(len);
+                let line = t.line_of(p);
+                let ls = t.line_start(line);
+                let n = t.line_len(line);
+                let max = if insertish { ls + n } else { ls + n.saturating_sub(1) };
+                p.min(max)
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v.retain(|&p| p != primary);
+        self.w_mut().extra = v;
+    }
+
+    /// Runs `f` with each cursor in turn as the window's cursor.
+    fn at_each(&mut self, mut f: impl FnMut(&mut Editor)) {
+        let extras = std::mem::take(&mut self.w_mut().extra);
+        let mut all: Vec<(usize, bool)> = extras.into_iter().map(|p| (p, false)).collect();
+        all.push((self.cursor(), true));
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let primary_want = self.w().want;
+        let was_multi = std::mem::replace(&mut self.in_multi, true);
+        self.begin_tx();
+        self.doc_mut().hold = true;
+
+        let mut done: Vec<(usize, bool)> = Vec::with_capacity(all.len());
+        let mut want_after = primary_want;
+        for (p, is_primary) in all {
+            let before = self.text().len_chars();
+            self.set_cur(p);
+            if is_primary {
+                self.w_mut().want = primary_want;
+            } else {
+                self.update_want();
+            }
+            f(self);
+            let now = self.cursor();
+            if is_primary {
+                want_after = self.w().want;
+            }
+            let after = self.text().len_chars();
+            if after != before {
+                // cursors handled before this one sit after the edit
+                let d = after as isize - before as isize;
+                for o in done.iter_mut() {
+                    let moved = o.0 as isize + d;
+                    o.0 = if d < 0 { moved.max(now as isize) } else { moved }.max(0) as usize;
+                }
+            }
+            done.push((now, is_primary));
+        }
+
+        self.doc_mut().hold = false;
+        self.in_multi = was_multi;
+
+        let mut primary = self.cursor();
+        let mut extras = Vec::new();
+        for (p, is_primary) in done {
+            if is_primary {
+                primary = p;
+            } else {
+                extras.push(p);
+            }
+        }
+        self.set_cur(primary);
+        self.w_mut().want = want_after;
+        self.w_mut().extra = extras;
+        if !matches!(self.mode, Mode::Insert | Mode::Replace) {
+            let c = self.cursor();
+            self.doc_mut().commit_tx(c);
+        }
+        if let Some(i) = &mut self.insert {
+            i.start = primary;
+        }
+        self.clamp_extras();
+        self.stamp();
+    }
+
+    /// Drops the cursors that share a line with another one, for commands that act on lines.
+    fn one_per_line(&mut self) {
+        let t = self.text();
+        let mut seen = HashSet::new();
+        seen.insert(t.line_of(self.cursor()));
+        let keep: Vec<usize> = self.w().extra.iter().copied().filter(|&p| seen.insert(t.line_of(p))).collect();
+        self.w_mut().extra = keep;
+    }
+
+    /// Runs a Normal-mode command at every cursor.
+    pub(crate) fn exec_multi(&mut self, cmd: Cmd) {
+        if self.in_multi || self.w().extra.is_empty() || self.mode != Mode::Normal {
+            self.exec(cmd);
+            return;
+        }
+        match cmd.kind {
+            CmdKind::Move(_) => self.at_each(|e| e.exec(cmd)),
+            CmdKind::Op { op: Op::Yank, .. } => self.exec(cmd),
+            CmdKind::Op { target, .. } => {
+                if matches!(target, Target::Lines | Target::SelectionLines) {
+                    self.one_per_line();
+                }
+                self.at_each(|e| e.exec(cmd));
+                self.after_multi_edit();
+            }
+            CmdKind::Act(a) => match a {
+                Action::Insert(at) => {
+                    if matches!(at, InsertAt::Below | InsertAt::Above) {
+                        self.one_per_line();
+                    }
+                    self.at_each(|e| e.exec(cmd));
+                    self.after_multi_edit();
+                }
+                Action::Join { .. } => {
+                    self.one_per_line();
+                    self.at_each(|e| e.exec(cmd));
+                }
+                Action::Replace(_) | Action::Paste { .. } | Action::ToggleCase | Action::Increment(_) | Action::Dot => {
+                    self.at_each(|e| e.exec(cmd));
+                    self.after_multi_edit();
+                }
+                Action::Scroll(_) | Action::SetMark(_) | Action::StartSearch { .. } => self.exec(cmd),
+                _ => {
+                    self.clear_cursors();
+                    self.exec(cmd);
+                }
+            },
+        }
+    }
+
+    /// A command that opened Insert mode gets no completion menu while there are several cursors.
+    fn after_multi_edit(&mut self) {
+        if matches!(self.mode, Mode::Insert | Mode::Replace) {
+            self.menu = None;
+            self.complete_pending = false;
+        }
+    }
+
+    /// Keys that make or end several cursors. True when the key was used.
+    pub(crate) fn multi_key(&mut self, ev: KeyEvent) -> bool {
+        match ev.key {
+            Key::Esc if !self.w().extra.is_empty() => {
+                self.clear_cursors();
+                true
+            }
+            Key::Char('n') if ev.mods.ctrl => {
+                self.add_next_match();
+                true
+            }
+            Key::Down | Key::Up if ev.mods.ctrl || ev.mods.alt => {
+                self.add_cursor_on_line(ev.key == Key::Down);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn add_cursor(&mut self, at: usize) {
+        let old = self.cursor();
+        let mut v = std::mem::take(&mut self.w_mut().extra);
+        v.push(old);
+        v.sort_unstable();
+        v.dedup();
+        v.retain(|&p| p != at);
+        self.w_mut().extra = v;
+        self.set_cur(at);
+        self.update_want();
+        self.stamp();
+        let n = self.cursor_count();
+        self.set_message(format!("{n} cursors"));
+    }
+
+    /// Ctrl-n: the next whole-word match of the word under the cursor gets a cursor, at the
+    /// same place inside the word. The new cursor becomes the primary one.
+    fn add_next_match(&mut self) {
+        let t = self.text();
+        let n = t.len_chars();
+        let chars: Vec<char> = t.slice(0, n).chars().collect();
+        let p = self.cursor();
+        if p >= n || !is_word(chars[p]) {
+            self.error("No word under the cursor");
+            return;
+        }
+        let mut s = p;
+        while s > 0 && is_word(chars[s - 1]) {
+            s -= 1;
+        }
+        let mut e = p;
+        while e < n && is_word(chars[e]) {
+            e += 1;
+        }
+        let word = &chars[s..e];
+        let off = p - s;
+        let taken: HashSet<usize> = self.w().extra.iter().copied().chain(std::iter::once(p)).collect();
+
+        let mut i = e % n;
+        for _ in 0..n {
+            let end = i + word.len();
+            if end <= n
+                && chars[i..end] == *word
+                && (i == 0 || !is_word(chars[i - 1]))
+                && (end == n || !is_word(chars[end]))
+                && !taken.contains(&(i + off))
+            {
+                self.add_cursor(i + off);
+                return;
+            }
+            i = (i + 1) % n;
+        }
+        self.error("No more matches");
+    }
+
+    /// Ctrl-Down and Ctrl-Up: a cursor on the next or previous line, in the same column.
+    fn add_cursor_on_line(&mut self, down: bool) {
+        let t = self.text();
+        let line = t.line_of(self.cursor());
+        let target = if down { line + 1 } else { line.wrapping_sub(1) };
+        if target >= t.line_count() {
+            return;
+        }
+        let want = self.w().want.min(t.line_len(target).saturating_sub(1));
+        let at = t.line_start(target) + want;
+        self.add_cursor(at);
+    }
+
+    /// Insert mode with several cursors: what is typed goes in at every one.
+    /// True when the key was handled here.
+    pub(crate) fn multi_insert_key(&mut self, ev: KeyEvent) -> bool {
+        if self.in_multi || self.w().extra.is_empty() {
+            return false;
+        }
+        self.menu = None;
+        match ev.key {
+            Key::Esc => return self.multi_leave_insert(),
+            Key::Char('c' | '[') if ev.mods.ctrl => return self.multi_leave_insert(),
+            // one command from Insert mode is for the primary cursor only
+            Key::Char('o') if ev.mods.ctrl => {
+                self.clear_cursors();
+                return false;
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                let m = match ev.key {
+                    Key::Left => Motion::Left,
+                    Key::Right => Motion::Right,
+                    Key::Up => Motion::Up,
+                    Key::Down => Motion::Down,
+                    Key::Home => Motion::LineStart,
+                    _ => Motion::LineEnd,
+                };
+                self.break_undo();
+                self.at_each(|e| e.insert_move(m));
+                return true;
+            }
+            _ => {}
+        }
+        let typed = self.cur_typed.len();
+        let pending = self.insert_reg_pending;
+        self.at_each(|e| {
+            e.insert_reg_pending = pending;
+            e.insert_key_inner(ev);
+        });
+        // the dot register keeps one copy of the key, not one per cursor
+        if !self.replaying {
+            self.cur_typed.truncate(typed + 1);
+        }
+        true
+    }
+
+    /// Esc in Insert mode: the primary cursor leaves as usual and the others step left with it.
+    fn multi_leave_insert(&mut self) -> bool {
+        let extras = std::mem::take(&mut self.w_mut().extra);
+        self.finish_insert();
+        let t = self.text();
+        let n = t.len_chars();
+        let stepped: Vec<usize> = extras
+            .into_iter()
+            .map(|p| {
+                let p = p.min(n);
+                if p > t.line_start(t.line_of(p)) { p - 1 } else { p }
+            })
+            .collect();
+        self.w_mut().extra = stepped;
+        self.clamp_extras();
+        self.stamp();
+        true
+    }
+}

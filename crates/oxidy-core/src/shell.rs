@@ -744,12 +744,15 @@ impl Editor {
 
     /// The Normal-mode path without the shell's interception.
     pub(crate) fn normal_key(&mut self, ev: KeyEvent) {
+        if self.mode == Mode::Normal && self.parser.is_idle() && self.multi_key(ev) {
+            return;
+        }
         let ctx = crate::vim::ParseCtx { visual: self.visual_kind(), recording: self.macro_rec.is_some() };
         if self.parser.is_idle() {
             self.msg = None;
         }
         if let crate::vim::Parse::Done(cmd) = self.parser.feed(ev, &ctx) {
-            self.exec(cmd);
+            self.exec_multi(cmd);
         }
     }
 

@@ -89,6 +89,9 @@ pub struct Frame {
     pub bars: Vec<Bar>,
     pub panels: Vec<Panel>,
     pub rules: Vec<Rule>,
+    /// The other cursors that the window frontend draws itself, as (col, row). They have the
+    /// shape of `cursor`. Block cursors are cells in the grid instead and are not listed here.
+    pub extras: Vec<(u16, u16)>,
 }
 
 fn st(fg: Color, bg: Color) -> ContentStyle {
@@ -157,12 +160,13 @@ struct Canvas {
     bars: Vec<Bar>,
     panels: Vec<Panel>,
     rules: Vec<Rule>,
+    extras: Vec<(u16, u16)>,
 }
 
 impl Canvas {
     fn new(rows: usize, cols: usize, base: ContentStyle, gui: bool) -> Canvas {
         let blank = RenderCell { ch: ' ', style: base, transparent: false };
-        Canvas { grid: Grid::new(rows, cols, blank), rows, cols, gui, bars: Vec::new(), panels: Vec::new(), rules: Vec::new() }
+        Canvas { grid: Grid::new(rows, cols, blank), rows, cols, gui, bars: Vec::new(), panels: Vec::new(), rules: Vec::new(), extras: Vec::new() }
     }
 
     fn bar(&mut self, x: usize, y: usize, w: usize, bg: Color) {
@@ -296,7 +300,7 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize, gui: bo
         cursor = None;
     }
 
-    Frame { grid: cv.grid, cursor, bars: cv.bars, panels: cv.panels, rules: cv.rules }
+    Frame { grid: cv.grid, cursor, bars: cv.bars, panels: cv.panels, rules: cv.rules, extras: cv.extras }
 }
 
 // ----- buffer tabs -----
@@ -516,6 +520,27 @@ fn paint_pane(
         if let Some((_, e)) = selection {
             if e > char_count && cells.len() >= window.left && cells.len() - window.left < text_w {
                 cv.set_bg(text_x + cells.len() - window.left, y, selection_bg);
+            }
+        }
+
+        // The other cursors: a block is a cell in the mode color, which both frontends show.
+        // A bar or underline in the window is a shape, drawn like the primary one.
+        if active {
+            let (r, g, b) = mode_info(core).rgb;
+            let shaped = cv.gui && core.cursor_style() != CursorStyle::Block;
+            for &x in core.window_extras(win) {
+                let pos = text.pos_of(x);
+                if pos.line != row {
+                    continue;
+                }
+                let sc = text.display_col(row, pos.col, tab).saturating_sub(window.left);
+                if sc < text_w {
+                    if shaped {
+                        cv.extras.push(((text_x + sc) as u16, y as u16));
+                    } else {
+                        cv.grid.cells[y][text_x + sc].style = st(bg, Color::Rgb { r, g, b });
+                    }
+                }
             }
         }
 
@@ -954,5 +979,76 @@ fn paint_hover(cv: &mut Canvas, lines: &[String], cursor_x: usize, cursor_y: usi
     for (k, r) in rows.iter().enumerate() {
         cv.fill(left, top + k, w, 1, st(TEXT_BAR, POPUP_BG));
         cv.put(left + 1, top + k, r, st(TEXT_BAR, POPUP_BG), left + w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn painted(text: &str, keys: &str) -> (Editor, Frame) {
+        let (tx, _rx) = channel();
+        let mut ed = Editor::new(tx);
+        ed.core = oxidy_core::Editor::from_text(text);
+        ed.core.set_area(20, 80);
+        ed.core.feed_keys(keys);
+        let frame = paint(&ed, &Config::default(), 20, 80, false);
+        (ed, frame)
+    }
+
+    /// Cells in the text rows that carry the mode color as their background, as (row, col, char).
+    /// The tab line on top and the status and echo lines at the bottom use that color too.
+    fn cursor_cells(ed: &Editor, frame: &Frame) -> Vec<(usize, usize, char)> {
+        let (r, g, b) = mode_info(&ed.core).rgb;
+        let want = Color::Rgb { r, g, b };
+        let mut out = Vec::new();
+        for (y, row) in frame.grid.cells.iter().enumerate().take(17).skip(1) {
+            for (x, c) in row.iter().enumerate() {
+                if c.style.background_color == Some(want) {
+                    out.push((y, x, c.ch));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn extra_cursors_are_drawn_as_cells() {
+        let (ed, frame) = painted("foo bar foo\nfoo\n", "<C-n><C-n>");
+        assert_eq!(ed.core.cursor_count(), 3);
+        let cells = cursor_cells(&ed, &frame);
+        // two extras on an f each; the primary one is the frontend's own cursor
+        assert_eq!(cells.iter().filter(|c| c.2 == 'f').count(), 2, "{cells:?}");
+    }
+
+    #[test]
+    fn one_cursor_draws_no_extra_cells() {
+        let (ed, frame) = painted("foo bar foo\n", "");
+        assert!(cursor_cells(&ed, &frame).is_empty());
+    }
+
+    #[test]
+    fn an_extra_cursor_at_the_end_of_a_line_is_drawn_on_the_empty_cell() {
+        let (ed, frame) = painted("a\nb\n", "<C-Down>A");
+        let cells = cursor_cells(&ed, &frame);
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        assert_eq!(cells[0].2, ' ');
+    }
+
+    #[test]
+    fn the_window_draws_bar_cursors_itself() {
+        let (tx, _rx) = channel();
+        let mut ed = Editor::new(tx);
+        ed.core = oxidy_core::Editor::from_text("a\nb\nc\n");
+        ed.core.set_area(20, 80);
+        ed.core.feed_keys("<C-Down><C-Down>A");
+        let window = paint(&ed, &Config::default(), 20, 80, true);
+        assert_eq!(window.extras.len(), 2);
+        assert!(cursor_cells(&ed, &window).is_empty(), "no cells for a bar cursor");
+        // the terminal has no shapes: it gets cells
+        let terminal = paint(&ed, &Config::default(), 20, 80, false);
+        assert!(terminal.extras.is_empty());
+        assert_eq!(cursor_cells(&ed, &terminal).len(), 2);
     }
 }

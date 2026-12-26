@@ -84,11 +84,13 @@ pub struct Window {
     pub left: usize,
     pub height: usize,
     pub width: usize,
+    /// More cursors besides `cursor`, as character indexes in ascending order.
+    pub extra: Vec<usize>,
 }
 
 impl Window {
     pub fn new(doc: usize) -> Self {
-        Self { doc, cursor: 0, want: 0, top: 0, left: 0, height: 24, width: 80 }
+        Self { doc, cursor: 0, want: 0, top: 0, left: 0, height: 24, width: 80, extra: Vec::new() }
     }
 }
 
@@ -162,6 +164,10 @@ pub struct Editor {
     pub(crate) marks: HashMap<char, Pos>,
     pub(crate) dot: Option<DotRec>,
     pub(crate) replaying: bool,
+    /// True while a command runs once per cursor.
+    pub(crate) in_multi: bool,
+    /// Window, buffer and version the extra cursors were placed for.
+    pub(crate) extra_stamp: Option<(usize, usize, u64)>,
     pub(crate) cur_cmd: Option<Cmd>,
     pub(crate) cur_typed: Vec<KeyEvent>,
     pub(crate) cur_changed: bool,
@@ -247,6 +253,8 @@ impl Editor {
             marks: HashMap::new(),
             dot: None,
             replaying: false,
+            in_multi: false,
+            extra_stamp: None,
             cur_cmd: None,
             cur_typed: Vec::new(),
             cur_changed: false,
@@ -523,6 +531,7 @@ impl Editor {
     // ----- key entry point -----
 
     pub fn feed_key(&mut self, ev: KeyEvent) {
+        self.check_extras();
         if self.popup.take().is_some() && ev.key == Key::Esc && self.mode == Mode::Normal {
             return;
         }
@@ -555,6 +564,7 @@ impl Editor {
             self.error("E21: Cannot make changes, this buffer is read-only");
         }
         self.clamp_cursor();
+        self.clamp_extras();
         self.ensure_visible();
         self.finish_insert_once();
         if self.area.0 > 0 {
@@ -641,7 +651,7 @@ impl Editor {
         self.set_cur(c + s.chars().count());
     }
 
-    fn break_undo(&mut self) {
+    pub(crate) fn break_undo(&mut self) {
         let c = self.cursor();
         self.doc_mut().commit_tx(c);
         self.doc_mut().begin_tx(c);
@@ -838,6 +848,9 @@ impl Editor {
     }
 
     pub(crate) fn insert_key(&mut self, ev: KeyEvent) {
+        if self.multi_insert_key(ev) {
+            return;
+        }
         if self.menu.is_some() && self.menu_key(ev) {
             return;
         }
@@ -845,7 +858,7 @@ impl Editor {
         self.after_insert_key(ev);
     }
 
-    fn insert_key_inner(&mut self, ev: KeyEvent) {
+    pub(crate) fn insert_key_inner(&mut self, ev: KeyEvent) {
         if !self.replaying {
             self.cur_typed.push(ev);
         }
@@ -905,7 +918,7 @@ impl Editor {
         }
     }
 
-    fn insert_move(&mut self, m: Motion) {
+    pub(crate) fn insert_move(&mut self, m: Motion) {
         let cur = self.cursor();
         let want = self.w().want;
         let t = &self.docs[self.wins[self.active].doc].text;
