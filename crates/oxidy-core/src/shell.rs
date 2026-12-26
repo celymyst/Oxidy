@@ -131,6 +131,11 @@ impl Editor {
         digits(lines).max(3) + 1
     }
 
+    /// Works out where everything goes again, after an option such as `number` changed from outside.
+    pub fn refresh_layout(&mut self) {
+        self.relayout();
+    }
+
     pub(crate) fn relayout(&mut self) {
         let (rows, cols) = self.area;
         if rows == 0 || cols == 0 {

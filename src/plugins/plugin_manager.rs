@@ -281,6 +281,20 @@ mod tests {
     }
 
     #[test]
+    fn a_script_sets_the_editing_options() {
+        let m = manager(
+            "editing",
+            "oxidy.opt.scroll_off = 8;\noxidy.opt.ignore_case = false;\noxidy.opt.expand_tab = false;\noxidy.opt.wrap_scan = false;",
+        );
+        assert_eq!(m.config.opt.scroll_off, Some(8));
+        assert_eq!(m.config.opt.ignore_case, Some(false));
+        assert_eq!(m.config.opt.expand_tab, Some(false));
+        assert_eq!(m.config.opt.wrap_scan, Some(false));
+        assert_eq!(m.config.opt.smart_case, None);
+        assert!(m.last_error.is_none(), "{:?}", m.last_error);
+    }
+
+    #[test]
     fn reload_replaces_the_config() {
         let mut m = manager("replace", "oxidy.opt.tab_size = 4;");
         write(&m, "oxidy.opt.tab_size = 8;");

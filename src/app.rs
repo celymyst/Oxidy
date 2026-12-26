@@ -34,15 +34,6 @@ pub fn find_project_root(start: &std::path::Path) -> (std::path::PathBuf, bool) 
     (start.to_path_buf(), false)
 }
 
-/// Editor options as the config last set them.
-#[derive(Default)]
-struct Applied {
-    tab_size: Option<usize>,
-    number: Option<bool>,
-    relative_numbers: Option<bool>,
-    clipboard: Option<bool>,
-}
-
 pub struct App {
     pub size: Size,
     pub editor: Editor,
@@ -62,7 +53,7 @@ pub struct App {
     /// `tab_size` last copied from the config into the editor, so a `:set`
     /// by the user survives until the config file changes.
     /// The options last applied to the editor, to notice what a new config changes.
-    applied: Applied,
+    applied: crate::plugins::options::Options,
     /// The `PluginManager::generation` that `config` was copied from.
     config_generation: u64,
     /// The language servers the running ones were started from.
@@ -158,7 +149,7 @@ impl App {
             ide: Ide::default(),
 
             event_receiver,
-            applied: Applied::default(),
+            applied: Default::default(),
             config_generation: u64::MAX,
             applied_lsps: std::collections::HashMap::new(),
             signals,
@@ -457,26 +448,9 @@ impl App {
     /// config says something different from last time, so a `:set` stays until the config
     /// is changed on that option.
     fn apply_config(&mut self) {
-        let o = &self.config.opt;
-        let defaults = oxidy_core::Options::default();
-        if o.tab_size != self.applied.tab_size {
-            self.applied.tab_size = o.tab_size;
-            if let Some(size) = o.tab_size {
-                self.editor.core.opts.tab_width = size.max(1);
-                self.editor.core.opts.shift_width = size.max(1);
-            }
-        }
-        if o.number != self.applied.number {
-            self.applied.number = o.number;
-            self.editor.core.opts.number = o.number.unwrap_or(defaults.number);
-        }
-        if o.relative_numbers != self.applied.relative_numbers {
-            self.applied.relative_numbers = o.relative_numbers;
-            self.editor.core.opts.relative_number = o.relative_numbers.unwrap_or(defaults.relative_number);
-        }
-        if o.clipboard != self.applied.clipboard {
-            self.applied.clipboard = o.clipboard;
-            self.editor.core.opts.clipboard = o.clipboard.unwrap_or(defaults.clipboard);
+        if self.config.opt.apply(&mut self.applied, &mut self.editor.core.opts) {
+            // the gutter may have changed width
+            self.editor.core.refresh_layout();
         }
         // running servers were started from the old commands
         if self.config.lsps != self.applied_lsps {

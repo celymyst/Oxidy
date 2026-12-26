@@ -10,6 +10,7 @@ use oxidy_core::{CandKind, CursorStyle, DocKind, EchoKind, Mode, OutKind, PaneSt
 
 use crate::core::editor::Editor;
 use crate::plugins::config::Config;
+use crate::render::chrome::Chrome;
 use crate::render::line::{layout_line, WIDE_TAIL};
 use crate::render::{Grid, RenderCell};
 use crate::syntax::Palette;
@@ -18,32 +19,6 @@ use crate::ui::mode::{hint_long, hint_short, mode_info};
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
-
-// Colors from the design boards.
-pub const BAR: Color = rgb(0x0F, 0x13, 0x18);
-pub const BAR_ON: Color = rgb(0x1C, 0x23, 0x30);
-pub const TEXT_ON: Color = rgb(0xE8, 0xED, 0xF4);
-pub const TEXT_BAR: Color = rgb(0xA9, 0xB3, 0xC0);
-pub const TEXT_DIM: Color = rgb(0x7A, 0x87, 0x98);
-pub const TEXT_FAINT: Color = rgb(0x55, 0x61, 0x70);
-pub const RULE: Color = rgb(0x2C, 0x36, 0x44);
-pub const LINE_NR: Color = rgb(0x5B, 0x68, 0x78);
-pub const LINE_NR_ON: Color = rgb(0xD2, 0xD9, 0xE3);
-pub const CURSOR_LINE: Color = rgb(0x12, 0x17, 0x20);
-pub const TILDE: Color = rgb(0x34, 0x3F, 0x4E);
-pub const TREE_GUIDE: Color = rgb(0x3F, 0x4A, 0x58);
-pub const TREE_DIR: Color = rgb(0x8A, 0xB0, 0xF2);
-pub const AMBER: Color = rgb(0xE3, 0xB0, 0x62);
-pub const ORANGE: Color = rgb(0xE6, 0xA2, 0x6A);
-pub const RED: Color = rgb(0xE8, 0x78, 0x6F);
-pub const GROUP: Color = rgb(0xA4, 0x8C, 0xF0);
-pub const BLUE: Color = rgb(0x6A, 0x9F, 0xE8);
-pub const PINK: Color = rgb(0xD8, 0x84, 0xC8);
-pub const INK: Color = rgb(0x0B, 0x0E, 0x12);
-pub const ECHO_TEXT: Color = rgb(0x85, 0x92, 0xA3);
-pub const POPUP_BG: Color = rgb(0x10, 0x14, 0x1A);
-pub const MENU_BG: Color = rgb(0x16, 0x1C, 0x25);
-pub const MENU_ON: Color = rgb(0x1B, 0x2A, 0x3D);
 
 pub struct CursorPlace {
     pub col: u16,
@@ -92,6 +67,8 @@ pub struct Frame {
     /// The other cursors that the window frontend draws itself, as (col, row). They have the
     /// shape of `cursor`. Block cursors are cells in the grid instead and are not listed here.
     pub extras: Vec<(u16, u16)>,
+    /// The color of dividers and the border of floating boxes.
+    pub rule: Color,
 }
 
 fn st(fg: Color, bg: Color) -> ContentStyle {
@@ -161,12 +138,13 @@ struct Canvas {
     panels: Vec<Panel>,
     rules: Vec<Rule>,
     extras: Vec<(u16, u16)>,
+    ch: Chrome,
 }
 
 impl Canvas {
-    fn new(rows: usize, cols: usize, base: ContentStyle, gui: bool) -> Canvas {
+    fn new(rows: usize, cols: usize, base: ContentStyle, gui: bool, ch: Chrome) -> Canvas {
         let blank = RenderCell { ch: ' ', style: base, transparent: false };
-        Canvas { grid: Grid::new(rows, cols, blank), rows, cols, gui, bars: Vec::new(), panels: Vec::new(), rules: Vec::new(), extras: Vec::new() }
+        Canvas { grid: Grid::new(rows, cols, blank), rows, cols, gui, bars: Vec::new(), panels: Vec::new(), rules: Vec::new(), extras: Vec::new(), ch }
     }
 
     fn bar(&mut self, x: usize, y: usize, w: usize, bg: Color) {
@@ -186,7 +164,7 @@ impl Canvas {
             self.rules.push(Rule { x, y, len });
         } else {
             for row in y..y + len {
-                self.put(x, row, "│", st(RULE, bg), self.cols);
+                self.put(x, row, "│", st(self.ch.rule, bg), self.cols);
             }
         }
     }
@@ -242,7 +220,8 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize, gui: bo
     let core = &editor.core;
     let theme = config.current_theme();
     let (bg, fg) = (theme.background(), theme.foreground());
-    let mut cv = Canvas::new(rows, cols, st(fg, bg), gui);
+    let chrome = Chrome::of(&theme);
+    let mut cv = Canvas::new(rows, cols, st(fg, bg), gui, chrome);
     let geo = core.geometry().clone();
     let mut cursor: Option<CursorPlace> = None;
 
@@ -300,17 +279,18 @@ pub fn paint(editor: &Editor, config: &Config, rows: usize, cols: usize, gui: bo
         cursor = None;
     }
 
-    Frame { grid: cv.grid, cursor, bars: cv.bars, panels: cv.panels, rules: cv.rules, extras: cv.extras }
+    Frame { grid: cv.grid, cursor, bars: cv.bars, panels: cv.panels, rules: cv.rules, extras: cv.extras, rule: chrome.rule }
 }
 
 // ----- buffer tabs -----
 
 fn paint_tabline(cv: &mut Canvas, editor: &Editor, cols: usize) {
+    let ch = cv.ch;
     let core = &editor.core;
-    cv.fill(0, 0, cols, 1, st(TEXT_DIM, BAR));
-    cv.bar(0, 0, cols, BAR);
+    cv.fill(0, 0, cols, 1, st(ch.text_dim, ch.bar));
+    cv.bar(0, 0, cols, ch.bar);
     let brand = " OXIDY ";
-    let mut x = cv.put(0, 0, brand, bold(INK, BLUE), cols);
+    let mut x = cv.put(0, 0, brand, bold(ch.ink, ch.blue), cols);
 
     let right = if std::env::var("COLORTERM").map(|v| v == "truecolor" || v == "24bit").unwrap_or(false) { " truecolor " } else { "" };
     let right_w = width_of(right);
@@ -335,13 +315,13 @@ fn paint_tabline(cv: &mut Canvas, editor: &Editor, cols: usize) {
         first += 1;
     }
     if first > 0 {
-        x = cv.put(x, 0, " «", st(TEXT_DIM, BAR), limit);
+        x = cv.put(x, 0, " «", st(ch.text_dim, ch.bar), limit);
     }
     for l in &labels[first..] {
-        let (style, mod_style) = if l.2 { (st(TEXT_ON, BAR_ON), st(AMBER, BAR_ON)) } else { (st(TEXT_DIM, BAR), st(AMBER, BAR)) };
+        let (style, mod_style) = if l.2 { (st(ch.text_on, ch.bar_on), st(ch.amber, ch.bar_on)) } else { (st(ch.text_dim, ch.bar), st(ch.amber, ch.bar)) };
         if x + width_of_tab(l) > limit {
             if x + 2 <= limit {
-                cv.put(x, 0, " »", st(TEXT_DIM, BAR), limit);
+                cv.put(x, 0, " »", st(ch.text_dim, ch.bar), limit);
             }
             break;
         }
@@ -352,12 +332,13 @@ fn paint_tabline(cv: &mut Canvas, editor: &Editor, cols: usize) {
         }
         x = cv.put(x, 0, " ", style, limit);
     }
-    cv.put(cols.saturating_sub(right_w), 0, right, st(TEXT_FAINT, BAR), cols);
+    cv.put(cols.saturating_sub(right_w), 0, right, st(ch.text_faint, ch.bar), cols);
 }
 
 // ----- file tree -----
 
 fn paint_tree(cv: &mut Canvas, editor: &Editor, rect: &CoreRect, bg: Color) {
+    let ch = cv.ch;
     let core = &editor.core;
     let tree = &core.tree;
     let rows = tree.rows();
@@ -377,34 +358,34 @@ fn paint_tree(cv: &mut Canvas, editor: &Editor, rect: &CoreRect, bg: Color) {
         let Some(row) = rows.get(idx) else { continue };
         let selected = tree.focused && idx == tree.sel;
         let on = current.as_ref() == Some(&row.path);
-        let row_bg = if selected { RULE } else if on { BAR_ON } else { bg };
-        cv.fill(rect.x, y, rect.w, 1, st(TEXT_BAR, row_bg));
+        let row_bg = if selected { ch.rule } else if on { ch.bar_on } else { bg };
+        cv.fill(rect.x, y, rect.w, 1, st(ch.text_bar, row_bg));
         cv.bar(rect.x, y, rect.w, bg);
         let guide = format!(" {}", "│ ".repeat(row.depth));
         let icon = if row.is_dir { if row.expanded { "▾ " } else { "▸ " } } else { "" };
         let name = if row.is_dir { format!("{}/", row.name) } else { row.name.clone() };
         let limit = rect.x + rect.w;
-        let mut x = cv.put(rect.x, y, &guide, st(TREE_GUIDE, row_bg), limit);
-        x = cv.put(x, y, icon, st(TREE_GUIDE, row_bg), limit);
-        let name_style = if on || selected { st(TEXT_ON, row_bg) } else if row.is_dir { st(TREE_DIR, row_bg) } else { st(TEXT_BAR, row_bg) };
+        let mut x = cv.put(rect.x, y, &guide, st(ch.tree_guide, row_bg), limit);
+        x = cv.put(x, y, icon, st(ch.tree_guide, row_bg), limit);
+        let name_style = if on || selected { st(ch.text_on, row_bg) } else if row.is_dir { st(ch.tree_dir, row_bg) } else { st(ch.text_bar, row_bg) };
         x = cv.put(x, y, &name, name_style, limit);
         if modified.contains(&row.path) {
-            cv.put(x, y, " [+]", st(AMBER, row_bg), limit);
+            cv.put(x, y, " [+]", st(ch.amber, row_bg), limit);
         }
     }
 
     // footer: project name left, branch right
     let y = rect.y + rect.h.saturating_sub(1);
-    cv.fill(rect.x, y, rect.w, 1, st(TEXT_DIM, BAR));
-    cv.bar(rect.x, y, rect.w, BAR);
+    cv.fill(rect.x, y, rect.w, 1, st(ch.text_dim, ch.bar));
+    cv.bar(rect.x, y, rect.w, ch.bar);
     let project = tree.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
     let left = format!(" {}/", project);
-    cv.put(rect.x, y, &left, st(TEXT_DIM, BAR), rect.x + rect.w);
+    cv.put(rect.x, y, &left, st(ch.text_dim, ch.bar), rect.x + rect.w);
     if !editor.branch.is_empty() {
         let right = format!("{} ", editor.branch);
         let rw = width_of(&right);
         if rw + width_of(&left) + 1 <= rect.w {
-            cv.put(rect.x + rect.w - rw, y, &right, st(TEXT_DIM, BAR), rect.x + rect.w);
+            cv.put(rect.x + rect.w - rw, y, &right, st(ch.text_dim, ch.bar), rect.x + rect.w);
         }
     }
 }
@@ -421,6 +402,7 @@ fn paint_pane(
     rect: CoreRect,
     active: bool,
 ) -> Option<CursorPlace> {
+    let ch = cv.ch;
     let core = &editor.core;
     let theme = config.current_theme();
     let palette = Palette::new(&theme);
@@ -445,12 +427,12 @@ fn paint_pane(
         let y = rect.y + screen_row;
         let row = window.top + screen_row;
         if row >= line_count {
-            cv.put(rect.x, y, "~", st(TILDE, bg), rect.x + rect.w);
+            cv.put(rect.x, y, "~", st(ch.tilde, bg), rect.x + rect.w);
             continue;
         }
 
         let on_cursor_line = row == cursor.line;
-        let row_bg = if active && on_cursor_line && !visual { CURSOR_LINE } else { bg };
+        let row_bg = if active && on_cursor_line && !visual { ch.cursor_line } else { bg };
         cv.fill(rect.x, y, rect.w, 1, st(fg, row_bg));
 
         if gutter > 0 {
@@ -461,11 +443,11 @@ fn paint_pane(
                 format!("{:>w$} ", number, w = gutter - 1)
             };
             let nr_color = match core.line_severity(core.window(win).doc, row) {
-                Some(Severity::Error) => RED,
-                Some(Severity::Warning) => AMBER,
-                Some(_) => TREE_DIR,
-                None if on_cursor_line => LINE_NR_ON,
-                None => LINE_NR,
+                Some(Severity::Error) => ch.red,
+                Some(Severity::Warning) => ch.amber,
+                Some(_) => ch.tree_dir,
+                None if on_cursor_line => ch.line_nr_on,
+                None => ch.line_nr,
             };
             let style = if on_cursor_line { bold(nr_color, row_bg) } else { st(nr_color, row_bg) };
             cv.put(rect.x, y, &label, style, text_x);
@@ -476,7 +458,7 @@ fn paint_pane(
         let cells = layout_line(&line, tab);
 
         let mut colors = vec![fg; char_count];
-        if let Some(c) = view_colors(core.window_doc(win), &line, fg) {
+        if let Some(c) = view_colors(core.window_doc(win), &line, fg, &ch) {
             colors = c;
         } else if let (DocKind::File, Some(path)) = (&doc.kind, &doc.path) {
             colors = editor.syntax.colors(&path.to_string_lossy(), row, &|r| text.line_string(r), &palette);
@@ -561,7 +543,7 @@ fn paint_pane(
                         rgb: mode_info(core).rgb,
                     });
                 } else {
-                    cv.set_bg(text_x + sc, y, RULE);
+                    cv.set_bg(text_x + sc, y, ch.rule);
                 }
             }
         }
@@ -573,10 +555,11 @@ fn paint_pane(
 }
 
 fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: CoreRect, active: bool) {
+    let ch = cv.ch;
     let y = rect.y + rect.h.saturating_sub(1);
     let end = rect.x + rect.w;
-    cv.fill(rect.x, y, rect.w, 1, st(if active { TEXT_BAR } else { TEXT_DIM }, BAR));
-    cv.bar(rect.x, y, rect.w, BAR);
+    cv.fill(rect.x, y, rect.w, 1, st(if active { ch.text_bar } else { ch.text_dim }, ch.bar));
+    cv.bar(rect.x, y, rect.w, ch.bar);
     let modified = if status.modified { " [+]" } else { "" };
 
     if !active {
@@ -584,31 +567,31 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
         let right = format!("{}:{} ", status.line, status.col);
         let rw = width_of(&right);
         let fitted = tail_fit(&left, rect.w.saturating_sub(rw + 1));
-        cv.put(rect.x, y, &fitted, st(TEXT_DIM, BAR), end);
-        cv.put(end - rw.min(rect.w), y, &right, st(TEXT_DIM, BAR), end);
+        cv.put(rect.x, y, &fitted, st(ch.text_dim, ch.bar), end);
+        cv.put(end - rw.min(rect.w), y, &right, st(ch.text_dim, ch.bar), end);
         return;
     }
 
     let core = &editor.core;
     let info = mode_info(core);
     let mode_color = Color::Rgb { r: info.rgb.0, g: info.rgb.1, b: info.rgb.2 };
-    let (label, color) = if core.tree.focused { ("TREE", TREE_DIR) } else { (info.label, mode_color) };
+    let (label, color) = if core.tree.focused { ("TREE", ch.tree_dir) } else { (info.label, mode_color) };
 
-    let mode_chip = (format!(" {} ", label), bold(INK, color));
-    let path_chip = (format!(" {}{} ", status.name, modified), st(TEXT_ON, BAR_ON));
-    let branch = (if editor.branch.is_empty() { String::new() } else { format!(" {} ", editor.branch) }, st(TEXT_DIM, BAR));
+    let mode_chip = (format!(" {} ", label), bold(ch.ink, color));
+    let path_chip = (format!(" {}{} ", status.name, modified), st(ch.text_on, ch.bar_on));
+    let branch = (if editor.branch.is_empty() { String::new() } else { format!(" {} ", editor.branch) }, st(ch.text_dim, ch.bar));
 
     let (errors, warns) = core.diagnostic_counts();
-    let activity = (if core.activity().is_empty() { String::new() } else { format!(" {} ", core.activity()) }, st(TEXT_DIM, BAR));
-    let warn_chip = (if errors > 0 { format!("E:{errors} ") } else { String::new() }, st(RED, BAR));
-    let warnings = (if warns > 0 { format!("W:{warns} ") } else { String::new() }, st(AMBER, BAR));
-    let lang = (format!(" {} ", status.language), st(TEXT_BAR, BAR));
+    let activity = (if core.activity().is_empty() { String::new() } else { format!(" {} ", core.activity()) }, st(ch.text_dim, ch.bar));
+    let warn_chip = (if errors > 0 { format!("E:{errors} ") } else { String::new() }, st(ch.red, ch.bar));
+    let warnings = (if warns > 0 { format!("W:{warns} ") } else { String::new() }, st(ch.amber, ch.bar));
+    let lang = (format!(" {} ", status.language), st(ch.text_bar, ch.bar));
     let enc = (
         format!(" {}{} ", status.encoding, if status.eol == "CRLF" { " crlf" } else { "" }),
-        st(TEXT_DIM, BAR),
+        st(ch.text_dim, ch.bar),
     );
-    let pos = (format!(" {}:{} ", status.line, status.col), st(TEXT_ON, BAR_ON));
-    let pct = (format!(" {}% ", status.percent), bold(INK, color));
+    let pos = (format!(" {}:{} ", status.line, status.col), st(ch.text_on, ch.bar_on));
+    let pct = (format!(" {}% ", status.percent), bold(ch.ink, color));
 
     // drop pieces, least important first, until the line fits
     let mut left: Segs = vec![mode_chip, path_chip, branch];
@@ -653,34 +636,34 @@ fn paint_status(cv: &mut Canvas, editor: &Editor, status: &PaneStatus, rect: Cor
 
 /// Colors for a line of a buffer that is a view (compiler output, a diff, a
 /// directory). None for ordinary files.
-fn view_colors(doc: &oxidy_core::Document, line: &str, fg: Color) -> Option<Vec<Color>> {
+fn view_colors(doc: &oxidy_core::Document, line: &str, fg: Color, ch: &Chrome) -> Option<Vec<Color>> {
     let n = line.chars().count();
     let all = |c: Color| Some(vec![c; n]);
     let label = doc.label.as_deref().unwrap_or("");
     match &doc.kind {
         DocKind::File | DocKind::UndoTree { .. } => None,
-        DocKind::Oil { .. } => all(if line.trim_end().ends_with('/') { TREE_DIR } else { fg }),
+        DocKind::Oil { .. } => all(if line.trim_end().ends_with('/') { ch.tree_dir } else { fg }),
         DocKind::Output(OutKind::GitStatus) => {
             let c = match line.get(..2) {
-                Some("##") => TEXT_DIM,
+                Some("##") => ch.text_dim,
                 Some("??") => rgb(0x9C, 0xCB, 0x8A),
-                Some(x) if x.contains('D') => RED,
+                Some(x) if x.contains('D') => ch.red,
                 Some(x) if x.contains('A') => rgb(0x9C, 0xCB, 0x8A),
-                Some(_) => AMBER,
+                Some(_) => ch.amber,
                 None => fg,
             };
             all(c)
         }
-        DocKind::Output(OutKind::Branches) => all(if line.starts_with('*') { BLUE } else { fg }),
+        DocKind::Output(OutKind::Branches) => all(if line.starts_with('*') { ch.blue } else { fg }),
         DocKind::Output(OutKind::Plain) if label == "*git diff*" => {
             let c = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") {
-                TEXT_DIM
+                ch.text_dim
             } else if line.starts_with("@@") {
-                BLUE
+                ch.blue
             } else if line.starts_with('+') {
                 rgb(0x9C, 0xCB, 0x8A)
             } else if line.starts_with('-') {
-                RED
+                ch.red
             } else {
                 fg
             };
@@ -689,11 +672,11 @@ fn view_colors(doc: &oxidy_core::Document, line: &str, fg: Color) -> Option<Vec<
         DocKind::Output(_) => {
             let t = line.trim_start();
             let c = if line.starts_with("$ ") || line.starts_with('[') {
-                TEXT_DIM
+                ch.text_dim
             } else if t.starts_with("error") {
-                RED
+                ch.red
             } else if t.starts_with("warning") {
-                AMBER
+                ch.amber
             } else {
                 fg
             };
@@ -709,7 +692,7 @@ fn view_colors(doc: &oxidy_core::Document, line: &str, fg: Color) -> Option<Vec<
                     }
                     let first = line[..start].chars().count();
                     for slot in colors.iter_mut().skip(first).take(len) {
-                        *slot = TREE_DIR;
+                        *slot = ch.tree_dir;
                     }
                 }
             }
@@ -719,10 +702,11 @@ fn view_colors(doc: &oxidy_core::Document, line: &str, fg: Color) -> Option<Vec<
 }
 
 fn paint_echo(cv: &mut Canvas, editor: &Editor, y: usize) {
+    let ch = cv.ch;
     let core = &editor.core;
     let cols = cv.cols;
     let theme_bg = cv.grid.cells[y][0].style.background_color.unwrap_or(Color::Reset);
-    cv.fill(0, y, cols, 1, st(ECHO_TEXT, theme_bg));
+    cv.fill(0, y, cols, 1, st(ch.echo_text, theme_bg));
 
     let hint = if core.mode() == Mode::Normal && core.pending_op().is_none() && core.which_key().is_some() {
         "ESC close · BS back".to_string()
@@ -740,31 +724,32 @@ fn paint_echo(cv: &mut Canvas, editor: &Editor, y: usize) {
             oxidy_core::CmdlineKind::SearchFwd => "/",
             oxidy_core::CmdlineKind::SearchBack => "?",
         };
-        let x = cv.put(0, y, prompt, st(AMBER, theme_bg), cols);
-        left_end = cv.put(x, y, &core.cmdline, st(TEXT_ON, theme_bg), cols);
+        let x = cv.put(0, y, prompt, st(ch.amber, theme_bg), cols);
+        left_end = cv.put(x, y, &core.cmdline, st(ch.text_on, theme_bg), cols);
     } else {
         let echo = core.echo();
         let style = match (echo.kind, echo.error) {
-            (_, true) => bold(RED, theme_bg),
-            (EchoKind::Message, false) => st(ECHO_TEXT, theme_bg),
-            (EchoKind::Pending, _) => bold(ORANGE, theme_bg),
+            (_, true) => bold(ch.red, theme_bg),
+            (EchoKind::Message, false) => st(ch.echo_text, theme_bg),
+            (EchoKind::Pending, _) => bold(ch.orange, theme_bg),
             (EchoKind::Mode, _) => {
                 let info = mode_info(core);
                 bold(Color::Rgb { r: info.rgb.0, g: info.rgb.1, b: info.rgb.2 }, theme_bg)
             }
-            (EchoKind::Empty, _) => st(ECHO_TEXT, theme_bg),
+            (EchoKind::Empty, _) => st(ch.echo_text, theme_bg),
         };
         let room = cols.saturating_sub(if echo.kind == EchoKind::Message { 0 } else { hint_w });
         left_end = cv.put(0, y, &head_fit(&echo.text, room), style, cols);
     }
     if left_end + hint_w < cols {
-        cv.put(cols - hint_w, y, &hint, st(TEXT_FAINT, theme_bg), cols);
+        cv.put(cols - hint_w, y, &hint, st(ch.text_faint, theme_bg), cols);
     }
 }
 
 // ----- overlays -----
 
 fn paint_which_key(cv: &mut Canvas, wk: &oxidy_core::WhichKey, pane_x: usize, pane_w: usize, status_y: usize, pending: bool) {
+    let ch = cv.ch;
     let per_row = 3;
     let item_w = 20;
     let inner = per_row * item_w;
@@ -781,20 +766,20 @@ fn paint_which_key(cv: &mut Canvas, wk: &oxidy_core::WhichKey, pane_x: usize, pa
     let top = status_y.saturating_sub(box_h);
     let left = (pane_x + pane_w).saturating_sub(box_w + 2).max(pane_x);
     let right = (left + box_w).min(cv.cols);
-    let panel = st(TEXT_BAR, POPUP_BG);
+    let panel = st(ch.text_bar, ch.popup_bg);
     cv.fill(left, top, right - left, box_h, panel);
 
-    let line_style = st(TEXT_FAINT, POPUP_BG);
-    let title_style = if pending { bold(INK, PINK) } else { bold(INK, BLUE) };
+    let line_style = st(ch.text_faint, ch.popup_bg);
+    let title_style = if pending { bold(ch.ink, ch.pink) } else { bold(ch.ink, ch.blue) };
     let head = format!(" {} ", wk.title);
     let foot = " ESC close · BS back ";
     let foot_w = width_of(foot);
 
     if cv.gui {
         // the window frontend draws the rounded border itself
-        cv.panel(left, top, right - left, box_h, POPUP_BG);
+        cv.panel(left, top, right - left, box_h, ch.popup_bg);
         cv.put(left + 2, top, &head, title_style, right);
-        cv.put(right.saturating_sub(foot_w + 1).max(left + 2), top + box_h - 1, foot, st(TEXT_DIM, POPUP_BG), right);
+        cv.put(right.saturating_sub(foot_w + 1).max(left + 2), top + box_h - 1, foot, st(ch.text_dim, ch.popup_bg), right);
     } else {
         // top border: ┌─ title ───┐
         let mut x = cv.put(left, top, "┌─", line_style, right);
@@ -812,8 +797,8 @@ fn paint_which_key(cv: &mut Canvas, wk: &oxidy_core::WhichKey, pane_x: usize, pa
         let mut x = left + 2;
         for c in 0..cols_fit {
             let Some(item) = wk.items.get(r * cols_fit + c) else { break };
-            let kx = cv.put(x, y, &format!("{:<4}", item.key), bold(TEXT_ON, POPUP_BG), right);
-            let dstyle = if item.group { st(GROUP, POPUP_BG) } else { st(TEXT_BAR, POPUP_BG) };
+            let kx = cv.put(x, y, &format!("{:<4}", item.key), bold(ch.text_on, ch.popup_bg), right);
+            let dstyle = if item.group { st(ch.group, ch.popup_bg) } else { st(ch.text_bar, ch.popup_bg) };
             cv.put(kx, y, &head_fit(&format!("{:<16}", item.desc), 16), dstyle, right);
             x += item_w;
         }
@@ -827,12 +812,13 @@ fn paint_which_key(cv: &mut Canvas, wk: &oxidy_core::WhichKey, pane_x: usize, pa
         let bx = cv.put(left, by, "└", line_style, right);
         let fill = (right - bx).saturating_sub(foot_w + 2);
         let bx = cv.put(bx, by, &"─".repeat(fill), line_style, right);
-        let bx = cv.put(bx, by, foot, st(TEXT_DIM, POPUP_BG), right);
+        let bx = cv.put(bx, by, foot, st(ch.text_dim, ch.popup_bg), right);
         cv.put(bx, by, "─┘", line_style, right);
     }
 }
 
 fn paint_completions(cv: &mut Canvas, c: &oxidy_core::Completions, left: usize, status_y: usize) {
+    let ch = cv.ch;
     const MAX_ROWS: usize = 8;
     let n = c.items.len().min(MAX_ROWS);
     if n == 0 || status_y < n {
@@ -855,42 +841,42 @@ fn paint_completions(cv: &mut Canvas, c: &oxidy_core::Completions, left: usize, 
     total += 1;
     let total = total.min(cv.cols.saturating_sub(left));
     let top = status_y - n;
-    cv.panel(left, top, total, n, MENU_BG);
+    cv.panel(left, top, total, n, ch.menu_bg);
     for (i, item) in shown.iter().enumerate() {
         let y = top + i;
         let on = c.selected == Some(first + i);
-        let bg = if on { MENU_ON } else { MENU_BG };
-        let fgc = if on { TEXT_ON } else { TEXT_BAR };
+        let bg = if on { ch.menu_on } else { ch.menu_bg };
+        let fgc = if on { ch.text_on } else { ch.text_bar };
         cv.fill(left, y, total, 1, st(fgc, bg));
         let limit = left + total;
         let name_style = match item.kind {
-            CandKind::Dir => st(TREE_DIR, bg),
+            CandKind::Dir => st(ch.tree_dir, bg),
             _ => st(fgc, bg),
         };
         let mut x = cv.put(left + 1, y, &format!("{:<w$}", head_fit(&item.label, name_w), w = name_w), name_style, limit);
         x += 2;
         if key_w > 0 {
-            x = cv.put(x, y, &format!("{:<w$}", item.keys, w = key_w), st(GROUP, bg), limit) + 2;
+            x = cv.put(x, y, &format!("{:<w$}", item.keys, w = key_w), st(ch.group, bg), limit) + 2;
         }
         if kind_w > 0 {
-            x = cv.put(x, y, &format!("{:<w$}", kind_of(item), w = kind_w), st(TEXT_DIM, bg), limit) + 2;
+            x = cv.put(x, y, &format!("{:<w$}", kind_of(item), w = kind_w), st(ch.text_dim, bg), limit) + 2;
         }
         if doc_w > 0 {
-            cv.put(x, y, &head_fit(&item.doc, doc_w), st(TEXT_DIM, bg), limit);
+            cv.put(x, y, &head_fit(&item.doc, doc_w), st(ch.text_dim, bg), limit);
         }
     }
 }
 
 // ----- language server popups -----
 
-fn kind_color(kind: char) -> Color {
+fn kind_color(kind: char, ch: &Chrome) -> Color {
     match kind {
-        'f' => TREE_DIR,
-        't' => AMBER,
-        'k' => GROUP,
-        'c' => ORANGE,
-        'v' | 'p' => TEXT_BAR,
-        _ => TEXT_DIM,
+        'f' => ch.tree_dir,
+        't' => ch.amber,
+        'k' => ch.group,
+        'c' => ch.orange,
+        'v' | 'p' => ch.text_bar,
+        _ => ch.text_dim,
     }
 }
 
@@ -907,6 +893,7 @@ fn popup_top(cursor_y: usize, h: usize, limit_y: usize) -> Option<usize> {
 
 /// The completion list next to the word being typed.
 fn paint_menu(cv: &mut Canvas, m: &oxidy_core::Menu, left: usize, cursor_y: usize, limit_y: usize) {
+    let ch = cv.ch;
     let n = m.shown.len().min(oxidy_core::MENU_ROWS);
     if n == 0 {
         return;
@@ -922,19 +909,19 @@ fn paint_menu(cv: &mut Canvas, m: &oxidy_core::Menu, left: usize, cursor_y: usiz
     let left = left.min(cv.cols.saturating_sub(w));
     let Some(top) = popup_top(cursor_y, n, limit_y) else { return };
 
-    cv.panel(left, top, w, n, MENU_BG);
+    cv.panel(left, top, w, n, ch.menu_bg);
     for (k, item) in rows.iter().enumerate() {
         let y = top + k;
         let on = m.sel == Some(m.top + k);
-        let bg = if on { MENU_ON } else { MENU_BG };
-        let fgc = if on { TEXT_ON } else { TEXT_BAR };
+        let bg = if on { ch.menu_on } else { ch.menu_bg };
+        let fgc = if on { ch.text_on } else { ch.text_bar };
         cv.fill(left, y, w, 1, st(fgc, bg));
         let limit = left + w;
-        cv.put(left + 1, y, &item.kind.to_string(), st(kind_color(item.kind), bg), limit);
+        cv.put(left + 1, y, &item.kind.to_string(), st(kind_color(item.kind, &ch), bg), limit);
         let x = cv.put(left + 3, y, &head_fit(&item.label, label_w), st(fgc, bg), limit);
         if detail_w > 0 {
             let at = (left + 3 + label_w + 2).max(x + 1);
-            cv.put(at, y, &head_fit(&item.detail, detail_w), st(TEXT_DIM, bg), limit);
+            cv.put(at, y, &head_fit(&item.detail, detail_w), st(ch.text_dim, bg), limit);
         }
     }
 }
@@ -964,6 +951,7 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
 
 /// The text of a hover answer in a box next to the cursor.
 fn paint_hover(cv: &mut Canvas, lines: &[String], cursor_x: usize, cursor_y: usize, limit_y: usize) {
+    let ch = cv.ch;
     let max_w = 72.min(cv.cols.saturating_sub(4));
     let mut rows: Vec<String> = Vec::new();
     for l in lines {
@@ -981,10 +969,10 @@ fn paint_hover(cv: &mut Canvas, lines: &[String], cursor_x: usize, cursor_y: usi
     let w = rows.iter().map(|r| width_of(r)).max().unwrap_or(0) + 2;
     let left = cursor_x.min(cv.cols.saturating_sub(w));
     let Some(top) = popup_top(cursor_y, rows.len(), limit_y) else { return };
-    cv.panel(left, top, w, rows.len(), POPUP_BG);
+    cv.panel(left, top, w, rows.len(), ch.popup_bg);
     for (k, r) in rows.iter().enumerate() {
-        cv.fill(left, top + k, w, 1, st(TEXT_BAR, POPUP_BG));
-        cv.put(left + 1, top + k, r, st(TEXT_BAR, POPUP_BG), left + w);
+        cv.fill(left, top + k, w, 1, st(ch.text_bar, ch.popup_bg));
+        cv.put(left + 1, top + k, r, st(ch.text_bar, ch.popup_bg), left + w);
     }
 }
 
@@ -1056,5 +1044,51 @@ mod tests {
         let terminal = paint(&ed, &Config::default(), 20, 80, false);
         assert!(terminal.extras.is_empty());
         assert_eq!(cursor_cells(&ed, &terminal).len(), 2);
+    }
+
+    fn themed(bg: &str, fg: &str) -> Config {
+        let mut c = Config::default();
+        let t = crate::plugins::theme::Theme { Background: Some(bg.into()), Foreground: Some(fg.into()), ..Default::default() };
+        c.themes.insert("t".into(), t);
+        c.theme = Some("t".into());
+        c
+    }
+
+    fn editor() -> Editor {
+        let (tx, _rx) = channel();
+        let mut ed = Editor::new(tx);
+        ed.core = oxidy_core::Editor::from_text("fn main() {}\n");
+        ed.core.set_area(20, 80);
+        ed
+    }
+
+    #[test]
+    fn bars_and_dividers_follow_the_theme() {
+        let ed = editor();
+        let default = paint(&ed, &Config::default(), 20, 80, false);
+        let light_config = themed("#fafafa", "#202530");
+        let light = paint(&ed, &light_config, 20, 80, false);
+        let want = Chrome::of(&light_config.current_theme());
+        assert_eq!(light.grid.cells[0][79].style.background_color, Some(want.bar), "the tab line");
+        assert_ne!(light.grid.cells[0][79].style.background_color, default.grid.cells[0][79].style.background_color);
+        assert_eq!(light.rule, want.rule);
+        assert_ne!(light.rule, default.rule);
+    }
+
+    #[test]
+    fn the_default_theme_paints_the_bars_of_the_boards() {
+        let ed = editor();
+        let frame = paint(&ed, &Config::default(), 20, 80, false);
+        assert_eq!(frame.grid.cells[0][79].style.background_color, Some(Color::Rgb { r: 0x0F, g: 0x13, b: 0x18 }));
+        assert_eq!(frame.rule, Color::Rgb { r: 0x2C, g: 0x36, b: 0x44 });
+    }
+
+    #[test]
+    fn a_broken_theme_color_does_not_stop_the_frame() {
+        let ed = editor();
+        for bad in ["#fff", "red", "", "#é", "#zzzzzz"] {
+            let _ = paint(&ed, &themed(bad, bad), 20, 80, false);
+            let _ = paint(&ed, &themed(bad, bad), 20, 80, true);
+        }
     }
 }

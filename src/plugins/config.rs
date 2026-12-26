@@ -42,13 +42,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            opt: Options {
-                number: None,
-                relative_numbers: None,
-                natural_scroll: Some(false),
-                clipboard: None,
-                tab_size: Some(2)
-            },
+            opt: Options { natural_scroll: Some(false), tab_size: Some(2), ..Default::default() },
             theme: Some("".to_string()),
             themes: HashMap::new(),
             lsps: HashMap::new(),

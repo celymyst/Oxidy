@@ -74,6 +74,14 @@ oxidy.opt.tab_size = 4;
 oxidy.opt.number = true;
 oxidy.opt.relative_numbers = false;
 oxidy.opt.natural_scroll = true;
+oxidy.opt.clipboard = false;
+oxidy.opt.expand_tab = true;
+oxidy.opt.autoindent = true;
+oxidy.opt.smart_indent = true;
+oxidy.opt.ignore_case = true;
+oxidy.opt.smart_case = true;
+oxidy.opt.wrap_scan = true;
+oxidy.opt.scroll_off = 4;
 
 oxidy.theme = "warm";
 oxidy.themes.warm = #{ Background: "#201008", Foreground: "#f0e0d0" };
@@ -81,7 +89,7 @@ oxidy.themes.warm = #{ Background: "#201008", Foreground: "#f0e0d0" };
 oxidy.lsps["zig"] = #{ extensions: ["zig"], command: "zls", args: [] };
 ```
 
-Every load starts from the defaults, so deleting a line puts that setting back. An option that the script leaves out keeps the editor's own default; `:set` changes stay until the script changes that option. Changing `oxidy.lsps` restarts the running servers. The theme sets the editor background, text and syntax colors; the tab line, status line and panels keep a fixed palette.
+Every load starts from the defaults, so deleting a line puts that setting back. An option that the script leaves out keeps the editor's own default; `:set` changes stay until the script changes that option. Changing `oxidy.lsps` restarts the running servers. The theme sets the editor background, text and syntax colors. The tab line, status line, dividers and panels take their colors from the theme's `Background` and `Foreground`, each at the same distance between the two as in the default theme, so a light or warm theme gets bars that fit it. Function, Keyword, Number and SearchCurrent colors also set the accents in the file tree and status line. A color that is not `#rrggbb` is ignored and the default is used.
 
 ## Files and crashes
 
@@ -102,6 +110,6 @@ Not covered: extended attributes and ACLs are not copied when a save replaces a 
 
 ## Known gaps
 
-- No bold font in the window.
+- The window and the terminal were only run on Linux (the window under a software GL driver in Xvfb). The macOS paths, including the `pbcopy` and `pbpaste` clipboard commands and the state directory under `~/Library/Application Support`, have not been run on a Mac.
 - Snippet variable transforms (`${1/re/text/}`) are not applied; the placeholder is a plain mirror. `.` repeats a snippet as its default text. Placeholders are not tracked in Visual mode.
 - Tested against rust-analyzer, pyright, typescript-language-server and a scripted fake server. gopls, clangd and sourcekit-lsp are untested.

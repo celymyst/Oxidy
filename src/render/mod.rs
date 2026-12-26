@@ -1,4 +1,5 @@
 pub mod cell;
+pub mod chrome;
 pub mod line;
 pub mod shell;
 pub mod tui;

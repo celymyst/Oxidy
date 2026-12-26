@@ -82,6 +82,17 @@ impl Default for Theme {
     }
 }
 
+/// `#rrggbb` or `rrggbb`. Anything else is not a color: a short string, a name, characters
+/// that are not hex digits.
+fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
+    let h = s.trim().trim_start_matches('#');
+    // eight digits is accepted for a color with alpha written after it; the alpha is ignored
+    if (h.len() != 6 && h.len() != 8) || !h.is_ascii() {
+        return None;
+    }
+    Some((u8::from_str_radix(&h[0..2], 16).ok()?, u8::from_str_radix(&h[2..4], 16).ok()?, u8::from_str_radix(&h[4..6], 16).ok()?))
+}
+
 impl Theme {
     pub fn to_map(&self) -> HashMap<String, Color> {
         let mut map = HashMap::new();
@@ -98,12 +109,7 @@ impl Theme {
                         }
                     };
                     
-                    if let Some(hex) = &self.$field {
-                        let hex = hex.trim_start_matches('#');
-                        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or_default();
-                        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or_default();
-                        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or_default();
-
+                    if let Some((r, g, b)) = self.$field.as_deref().and_then(parse_hex) {
                         map.insert(key, Color::Rgb { r, g, b });
                     }
                 }
@@ -182,37 +188,31 @@ impl Theme {
     }
 
     pub fn background(&self) -> Color {
-        let hex = self.Background.as_ref().unwrap().trim_start_matches('#');
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or_default();
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or_default();
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or_default();
-
-        Color::Rgb { r, g, b }
+        Self::color_of(&self.Background, (0x0b, 0x0e, 0x12))
     }
 
     pub fn foreground(&self) -> Color {
-        let hex = self.Foreground.as_ref().unwrap().trim_start_matches('#');
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or_default();
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or_default();
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or_default();
-
-        Color::Rgb { r, g, b }
+        Self::color_of(&self.Foreground, (0xd2, 0xd9, 0xe3))
     }
 
     fn color_of(hex: &Option<String>, fallback: (u8, u8, u8)) -> Color {
-        let (r, g, b) = hex
-            .as_ref()
-            .map(|h| h.trim_start_matches('#'))
-            .filter(|h| h.len() >= 6 && h.is_char_boundary(6))
-            .and_then(|h| {
-                Some((
-                    u8::from_str_radix(&h[0..2], 16).ok()?,
-                    u8::from_str_radix(&h[2..4], 16).ok()?,
-                    u8::from_str_radix(&h[4..6], 16).ok()?,
-                ))
-            })
-            .unwrap_or(fallback);
+        let (r, g, b) = hex.as_deref().and_then(parse_hex).unwrap_or(fallback);
         Color::Rgb { r, g, b }
+    }
+
+    /// Color of keywords, which the chrome also uses for groups.
+    pub fn keyword(&self) -> Color {
+        Self::color_of(&self.Keyword, (0xa4, 0x8c, 0xf0))
+    }
+
+    /// Color of functions, which the chrome also uses for directories.
+    pub fn function(&self) -> Color {
+        Self::color_of(&self.Function, (0x8a, 0xb0, 0xf2))
+    }
+
+    /// Color of numbers, which the chrome also uses as its second accent.
+    pub fn number(&self) -> Color {
+        Self::color_of(&self.Number, (0xe6, 0xa2, 0x6a))
     }
 
     /// Background of the visual selection.
@@ -228,5 +228,36 @@ impl Theme {
     /// Background of the search match the cursor is on.
     pub fn search_current(&self) -> Color {
         Self::color_of(&self.SearchCurrent, (0xe3, 0xb0, 0x62))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_that_are_not_colors_fall_back_instead_of_panicking() {
+        for bad in ["", "#", "#fff", "red", "#12345", "#1234567", "#gggggg", "#é1234", "ééé", "#a1b2c3d4", "  "] {
+            let t = Theme { Background: Some(bad.into()), Foreground: Some(bad.into()), Selection: Some(bad.into()), ..Theme::default() };
+            let _ = t.background();
+            let _ = t.foreground();
+            let _ = t.selection();
+            let _ = t.to_map();
+        }
+    }
+
+    #[test]
+    fn a_theme_without_a_background_still_has_one() {
+        let t = Theme { Background: None, Foreground: None, ..Theme::default() };
+        assert_eq!(t.background(), Color::Rgb { r: 0x0b, g: 0x0e, b: 0x12 });
+        assert_eq!(t.foreground(), Color::Rgb { r: 0xd2, g: 0xd9, b: 0xe3 });
+        assert!(!t.to_map().contains_key("background"));
+    }
+
+    #[test]
+    fn hex_with_and_without_the_hash_and_in_either_case() {
+        assert_eq!(parse_hex("#A1b2C3"), Some((0xa1, 0xb2, 0xc3)));
+        assert_eq!(parse_hex("a1b2c3"), Some((0xa1, 0xb2, 0xc3)));
+        assert_eq!(parse_hex(" #a1b2c3 "), Some((0xa1, 0xb2, 0xc3)));
     }
 }

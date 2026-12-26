@@ -7,10 +7,11 @@ use crossterm::style::Color;
 use wgpu::util::StagingBelt;
 use wgpu::{CommandEncoder, Device, Queue, TextureView};
 use wgpu_glyph::ab_glyph::FontArc;
-use wgpu_glyph::{GlyphBrush, GlyphBrushBuilder, Layout, Section, Text};
+use crossterm::style::Attribute;
+use wgpu_glyph::{FontId, GlyphBrush, GlyphBrushBuilder, Layout, Section, Text};
 use winit::dpi::PhysicalSize;
 
-use super::get_font;
+use super::{get_bold_font, get_font};
 use crate::render::gui::utils::{glyph_advance, line_height, srgb_to_linear, FONT_SCALE};
 use crate::render::line::WIDE_TAIL;
 use crate::render::shell::{self, Frame};
@@ -156,7 +157,7 @@ impl ShellLayer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let glyph_brush = GlyphBrushBuilder::using_font(font.clone()).build(device, render_format);
+        let glyph_brush = GlyphBrushBuilder::using_fonts(vec![font.clone(), get_bold_font()]).build(device, render_format);
         let advance = glyph_advance(&font);
         Self { pipeline, vertex_buffer, glyph_brush, font, advance, vertex_count: 0 }
     }
@@ -219,7 +220,7 @@ impl ShellLayer {
 
         for r in &frame.rules {
             let x = (cx(r.x) + (adv / 2.0).floor()).round();
-            rects.push(Rect::flat(x, r.y as f32 * lh, x + 1.0, (r.y + r.len) as f32 * lh, linear(shell::RULE)));
+            rects.push(Rect::flat(x, r.y as f32 * lh, x + 1.0, (r.y + r.len) as f32 * lh, linear(frame.rule)));
         }
 
         for p in &frame.panels {
@@ -229,7 +230,7 @@ impl ShellLayer {
             let mut shadow = linear(Color::Rgb { r: 0, g: 0, b: 0 });
             shadow[3] = 0.45;
             rects.push(Rect { x0: x0 - 2.0, y0: y0 + 4.0, x1: x1 + 2.0, y1: y1 + 2.0, color: shadow, radius: 12.0, soft: 9.0 });
-            rects.push(Rect::round(x0, y0, x1, y1, linear(shell::RULE), 9.0));
+            rects.push(Rect::round(x0, y0, x1, y1, linear(frame.rule), 9.0));
             rects.push(Rect::round(x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0, linear(p.bg), 8.0));
         }
         self.push_runs(&mut rects, frame, theme_bg, &base, true);
@@ -324,15 +325,16 @@ impl ShellLayer {
             let mut run = String::new();
             let mut run_x = 0;
             let mut run_fg = theme_fg;
+            let mut run_bold = false;
             let mut spaces = 0;
 
-            let mut flush = |run: &mut String, run_x: usize, fg: Color, glyph_brush: &mut GlyphBrush<()>| {
+            let mut flush = |run: &mut String, run_x: usize, fg: Color, bold: bool, glyph_brush: &mut GlyphBrush<()>| {
                 if !run.is_empty() {
                     glyph_brush.queue(Section {
                         screen_position: (PAD_X + run_x as f32 * adv, y as f32 * lh + 1.0),
                         bounds,
                         layout: Layout::default_single_line(),
-                        text: vec![Text::new(run).with_color(linear(fg)).with_scale(FONT_SCALE)],
+                        text: vec![Text::new(run).with_color(linear(fg)).with_scale(FONT_SCALE).with_font_id(FontId(bold as usize))],
                         ..Section::default()
                     });
                     run.clear();
@@ -351,13 +353,15 @@ impl ShellLayer {
                     continue;
                 }
                 let fg = fg_of(x);
-                if !run.is_empty() && fg != run_fg {
-                    flush(&mut run, run_x, run_fg, &mut self.glyph_brush);
+                let bold = row[x].style.attributes.has(Attribute::Bold);
+                if !run.is_empty() && (fg != run_fg || bold != run_bold) {
+                    flush(&mut run, run_x, run_fg, run_bold, &mut self.glyph_brush);
                     spaces = 0;
                 }
                 if run.is_empty() {
                     run_x = x;
                     run_fg = fg;
+                    run_bold = bold;
                 } else {
                     run.extend(std::iter::repeat(' ').take(spaces));
                 }
@@ -365,10 +369,10 @@ impl ShellLayer {
                 run.push(ch);
                 // a wide character is wider than the font's cell, so nothing may follow it in the run
                 if unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) == 2 {
-                    flush(&mut run, run_x, run_fg, &mut self.glyph_brush);
+                    flush(&mut run, run_x, run_fg, run_bold, &mut self.glyph_brush);
                 }
             }
-            flush(&mut run, run_x, run_fg, &mut self.glyph_brush);
+            flush(&mut run, run_x, run_fg, run_bold, &mut self.glyph_brush);
         }
     }
 
