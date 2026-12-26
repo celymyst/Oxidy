@@ -447,7 +447,7 @@ fn write_command_saves() {
     e.feed_keys("xx:w<CR>");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "llo\n");
     assert!(!e.doc().is_modified());
-    assert_eq!(e.take_effects(), vec![Effect::Saved(1)]);
+    assert_eq!(e.take_effects(), vec![Effect::Saved(0)]);
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -26,6 +26,11 @@ pub struct Document {
     pub version: u64,
     pub final_newline: bool,
     pub crlf: bool,
+    /// Shown instead of the file name, for buffers like `*scratch*`.
+    pub label: Option<String>,
+    /// Where the cursor and top line were when a window last left this buffer.
+    pub last_cursor: usize,
+    pub last_top: usize,
     tree: UndoTree,
     tx: Option<Tx>,
     saved: usize,
@@ -50,6 +55,9 @@ impl Document {
             version: 0,
             final_newline,
             crlf,
+            label: None,
+            last_cursor: 0,
+            last_top: 0,
             tree: UndoTree::new(),
             tx: None,
             saved: 0,
@@ -93,6 +101,9 @@ impl Document {
     }
 
     pub fn name(&self) -> String {
+        if let Some(l) = &self.label {
+            return l.clone();
+        }
         match &self.path {
             Some(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             None => "[No Name]".to_string(),

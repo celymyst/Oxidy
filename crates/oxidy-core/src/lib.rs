@@ -17,7 +17,17 @@ pub mod textobj;
 pub mod editor;
 mod ex;
 mod ops;
+pub mod complete;
+pub mod layout;
+pub mod leader;
+pub mod shell;
+pub mod tree;
 pub mod vim;
 
 pub use cmd::{Op, VKind};
+pub use complete::{Cand, CandKind, Completions};
+pub use layout::{Dir, Pane, Rect, Sep, SplitDir};
+pub use leader::{WhichKey, WkItem};
+pub use shell::{BufInfo, Echo, EchoKind, Geometry, PaneStatus};
+pub use tree::{FileTree, TreeRow};
 pub use editor::{CmdlineKind, CursorStyle, Editor, Effect, Message, Mode, Options, Window};

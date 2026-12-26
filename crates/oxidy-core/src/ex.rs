@@ -103,6 +103,13 @@ impl Editor {
             return;
         }
         self.last_ex = line.to_string();
+        // `buffer-next` and the other long names stand for an Ex line
+        let head_end = line.find(char::is_whitespace).unwrap_or(line.len());
+        if let Some(n) = crate::leader::named(&line[..head_end]) {
+            let tail = line[head_end..].trim_start();
+            let expanded = if tail.is_empty() { n.line.to_string() } else { format!("{} {}", n.line, tail) };
+            return self.run_ex(&expanded);
+        }
         let last_line = self.text().line_count() - 1;
         let cur_line = self.text().line_of(self.cursor());
         let mut rest = line;
@@ -168,7 +175,57 @@ impl Editor {
             }
             "w" | "write" | "up" | "update" => self.ex_write(args, false, bang),
             "wq" | "x" | "xit" | "exit" => self.ex_write(args, true, bang),
-            "q" | "quit" | "clo" | "close" => self.ex_quit(bang),
+            "q" | "quit" => self.ex_quit(bang),
+            "clo" | "close" => self.close_window(),
+            "on" | "only" => self.only_window(),
+            "sp" | "split" | "new" => {
+                self.split_window(crate::layout::SplitDir::Stack);
+                if !args.is_empty() {
+                    self.effects.push_back(Effect::Open(args.to_string()));
+                } else if name == "new" {
+                    self.new_buffer();
+                }
+            }
+            "vs" | "vsp" | "vsplit" | "vne" | "vnew" => {
+                self.split_window(crate::layout::SplitDir::Side);
+                if !args.is_empty() {
+                    self.effects.push_back(Effect::Open(args.to_string()));
+                } else if name.starts_with("vne") {
+                    self.new_buffer();
+                }
+            }
+            "winc" | "wincmd" => {
+                if let Some(c) = args.chars().next() {
+                    self.wincmd(c);
+                }
+            }
+            "bn" | "bnext" => self.next_buffer(false),
+            "bp" | "bprevious" | "bN" | "bNext" => self.next_buffer(true),
+            "bd" | "bdelete" | "bw" | "bwipeout" => {
+                let target = if args.is_empty() { Ok(self.w().doc) } else { self.find_buffer(args) };
+                match target {
+                    Ok(i) => self.delete_buffer(i, bang),
+                    Err(e) => self.error(e),
+                }
+            }
+            "b" | "buffer" => {
+                if args.is_empty() {
+                    self.start_cmdline(crate::editor::CmdlineKind::Ex, "buffer ");
+                } else {
+                    match self.find_buffer(args) {
+                        Ok(i) => self.switch_buffer(i),
+                        Err(e) => self.error(e),
+                    }
+                }
+            }
+            "ls" | "buffers" | "files" => {
+                let text = self.buffer_list_text();
+                self.set_message(text);
+            }
+            "ene" | "enew" => self.new_buffer(),
+            "scratch" => self.scratch_buffer(),
+            "tree" | "NvimTreeToggle" => self.toggle_tree(),
+            "fin" | "find" => self.ex_find(args),
             "qa" | "qall" | "quita" | "quitall" => {
                 if !bang && self.docs.iter().any(|d| d.is_modified()) {
                     self.error("E37: No write since last change (add ! to override)");
@@ -198,9 +255,7 @@ impl Editor {
             }
             "e" | "edit" => {
                 if args.is_empty() {
-                    if let Some(p) = self.doc().path.clone() {
-                        self.effects.push_back(Effect::Open(p.to_string_lossy().to_string()));
-                    }
+                    self.reload_buffer();
                 } else {
                     self.effects.push_back(Effect::Open(args.to_string()));
                 }
@@ -291,8 +346,12 @@ impl Editor {
     }
 
     fn ex_quit(&mut self, bang: bool) {
-        if !bang && self.doc().is_modified() {
+        let doc = self.w().doc;
+        let shown_elsewhere = self.wins.iter().enumerate().any(|(i, w)| i != self.active && w.doc == doc);
+        if !bang && self.doc().is_modified() && !shown_elsewhere {
             self.error("E37: No write since last change (add ! to override)");
+        } else if self.wins.len() > 1 {
+            self.close_window();
         } else {
             self.effects.push_back(Effect::Quit { force: bang });
         }

@@ -1,14 +1,18 @@
 //! The editor: documents, a window, modal state and key handling.
 
 use crate::cmd::*;
+use crate::complete::CompCycle;
 use crate::doc::Document;
+use crate::layout::Layout;
+use crate::shell::Geometry;
+use crate::tree::FileTree;
 use crate::key::{Key, KeyEvent};
 use crate::motion::{self, FindState, MKind, MotionOut, Want};
 use crate::register::{Reg, Registers};
 use crate::search::Search;
 use crate::text::{Pos, Text};
 use crate::textobj::Region;
-use crate::vim::{Parse, ParseCtx, Parser};
+use crate::vim::Parser;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
@@ -166,6 +170,25 @@ pub struct Editor {
     pub(crate) ex_history: Vec<String>,
     pub(crate) hist_pos: Option<usize>,
     pub(crate) last_ex: String,
+    pub(crate) layout: Layout,
+    pub(crate) geo: Geometry,
+    pub(crate) area: (usize, usize),
+    pub tree: FileTree,
+    pub(crate) tree_g: bool,
+    /// Keys typed after the leader so far; `Some` while the leader is open.
+    pub(crate) leader: Option<Vec<char>>,
+    pub(crate) ctrl_w: bool,
+    pub(crate) bracket: Option<char>,
+    pub(crate) comp: Option<CompCycle>,
+    /// After Ctrl-o in insert mode: go back to insert once one command ran.
+    pub(crate) insert_once: Option<OnceState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OnceState {
+    /// The cursor was past the last character when Ctrl-o was pressed.
+    pub at_eol: bool,
+    pub armed: bool,
 }
 
 impl Default for Editor {
@@ -220,6 +243,16 @@ impl Editor {
             ex_history: Vec::new(),
             hist_pos: None,
             last_ex: String::new(),
+            layout: Layout::Leaf(0),
+            geo: Geometry::default(),
+            area: (0, 0),
+            tree: FileTree::new(std::env::current_dir().unwrap_or_else(|_| ".".into())),
+            tree_g: false,
+            leader: None,
+            ctrl_w: false,
+            bracket: None,
+            comp: None,
+            insert_once: None,
         }
     }
 
@@ -244,14 +277,7 @@ impl Editor {
     }
 
     fn show(&mut self, doc: Document) {
-        self.docs.push(doc);
-        let i = self.docs.len() - 1;
-        let (h, w) = (self.wins[self.active].height, self.wins[self.active].width);
-        self.wins[self.active] = Window::new(i);
-        self.wins[self.active].height = h;
-        self.wins[self.active].width = w;
-        self.mode = Mode::Normal;
-        self.insert = None;
+        self.show_or_reuse(doc);
     }
 
     // ----- accessors -----
@@ -476,18 +502,14 @@ impl Editor {
                 buf.push(ev);
             }
         }
+        if self.shell_key(ev) {
+            self.after_key();
+            return;
+        }
         match self.mode {
             Mode::Insert | Mode::Replace => self.insert_key(ev),
             Mode::Cmdline(_) => self.cmdline_key(ev),
-            Mode::Normal | Mode::Visual(_) => {
-                let ctx = ParseCtx { visual: self.visual_kind(), recording: self.macro_rec.is_some() };
-                if self.parser.is_idle() {
-                    self.msg = None;
-                }
-                if let Parse::Done(cmd) = self.parser.feed(ev, &ctx) {
-                    self.exec(cmd);
-                }
-            }
+            Mode::Normal | Mode::Visual(_) => self.normal_key(ev),
         }
         self.after_key();
     }
@@ -501,6 +523,10 @@ impl Editor {
     fn after_key(&mut self) {
         self.clamp_cursor();
         self.ensure_visible();
+        self.finish_insert_once();
+        if self.area.0 > 0 {
+            self.relayout();
+        }
         if self.mode == Mode::Normal && self.parser.is_idle() {
             if self.cur_changed && !self.replaying {
                 if let Some(cmd) = self.cur_cmd {
@@ -736,6 +762,44 @@ impl Editor {
         self.set_cur((cur as isize + delta).max(ls as isize) as usize);
     }
 
+    /// Ctrl-o: leave insert mode for one command.
+    fn insert_once_start(&mut self) {
+        let at = self.cursor();
+        let t = self.text();
+        let line = t.line_of(at);
+        let at_eol = t.line_len(line) > 0 && at >= t.line_end(line);
+        self.finish_insert();
+        // finish_insert stepped left like Esc does; Ctrl-o stays where it was
+        self.set_cur(at);
+        self.insert_once = Some(OnceState { at_eol, armed: false });
+    }
+
+    fn finish_insert_once(&mut self) {
+        let Some(mut o) = self.insert_once else { return };
+        if !o.armed {
+            o.armed = true;
+            self.insert_once = Some(o);
+            return;
+        }
+        match self.mode {
+            Mode::Normal if self.parser.is_idle() && self.leader.is_none() && !self.ctrl_w && self.bracket.is_none() => {
+                self.insert_once = None;
+                if o.at_eol {
+                    let line = self.text().line_of(self.cursor());
+                    let end = self.text().line_end(line);
+                    // the command left the cursor where it clamped; put it back after the last character
+                    if self.cursor() + 1 == end {
+                        self.set_cur(end);
+                    }
+                }
+                self.enter_insert(1, false);
+                self.begin_tx();
+            }
+            Mode::Normal | Mode::Visual(_) | Mode::Cmdline(_) => self.insert_once = Some(o),
+            _ => self.insert_once = None,
+        }
+    }
+
     pub(crate) fn insert_key(&mut self, ev: KeyEvent) {
         if !self.replaying {
             self.cur_typed.push(ev);
@@ -786,6 +850,7 @@ impl Editor {
                 'j' | 'm' => self.insert_newline(),
                 'c' | '[' => self.finish_insert(),
                 'r' => self.insert_reg_pending = true,
+                'o' => self.insert_once_start(),
                 't' => self.insert_shift_line(true),
                 'd' => self.insert_shift_line(false),
                 _ => {}
@@ -901,6 +966,9 @@ impl Editor {
     }
 
     pub(crate) fn cmdline_key(&mut self, ev: KeyEvent) {
+        if self.complete_key(ev) {
+            return;
+        }
         match ev.key {
             Key::Esc => self.cancel_cmdline(),
             Key::Char('c') if ev.mods.ctrl => self.cancel_cmdline(),
