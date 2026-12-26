@@ -10,9 +10,36 @@ pub fn calculate_gutter_width(font: &FontArc, font_scale: &f32, max_line: usize)
     width + 20.0
 }
 
+pub const FONT_SCALE: f32 = 26.0;
+
+/// Distance between the tops of two text rows.
+pub fn line_height() -> f32 {
+    FONT_SCALE + 2.0
+}
+
+/// Height of the strip at the bottom that holds the command line and messages.
+pub fn bottom_bar_height() -> f32 {
+    line_height() + 14.0
+}
+
+/// X position where text starts, after the line numbers.
+pub fn text_origin_x(font: &FontArc, line_count: usize) -> f32 {
+    20.0 + calculate_gutter_width(font, &FONT_SCALE, line_count.max(1))
+}
+
+/// Width of one character cell. The font is monospaced.
+pub fn glyph_advance(font: &FontArc) -> f32 {
+    let scaled = font.as_scaled(FONT_SCALE);
+    scaled.h_advance(scaled.glyph_id('0'))
+}
+
 pub fn status_bar_height() -> f32 {
     let padding = 8.0;
     return 30.0 + 26.0 + (padding * 2.0)
+}
+
+pub fn rgb_to_hex(rgb: (u8, u8, u8)) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
 }
 
 pub fn hex_to_wgpu_color(hex: &str) -> wgpu::Color {

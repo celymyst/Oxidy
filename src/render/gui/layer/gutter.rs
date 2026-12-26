@@ -8,7 +8,7 @@ use super::{Layer, get_font};
 use crate::plugins::config::Config;
 use crate::core::editor::Editor;
 use crate::ui::ui_manager::UiManager;
-use crate::render::gui::utils::{hex_to_wgpu_color, calculate_gutter_width, status_bar_height};
+use crate::render::gui::utils::{hex_to_wgpu_color, calculate_gutter_width, status_bar_height, line_height};
 
 pub struct GutterLayer {
     glyph_brush: GlyphBrush<()>,
@@ -41,28 +41,26 @@ impl Layer for GutterLayer {
         _queue: &Queue,
         surface_size: PhysicalSize<u32>,
     ) {
-        let buf_view = editor.active_view().unwrap();
-        let buffer = editor.active_buffer().unwrap();
+        let core = &editor.core;
+        let window = core.w();
+        let total = editor.line_count();
         let theme = config.current_theme();
-        let current_line_color = hex_to_wgpu_color(&theme.Foreground.unwrap_or_default()); // Use a muted color for line numbers
-        let normal_line_color = hex_to_wgpu_color(&theme.Comment.unwrap_or_default()); // Use a muted color for line numbers
-
+        let current_line_color = hex_to_wgpu_color(&theme.Foreground.unwrap_or_default());
+        let normal_line_color = hex_to_wgpu_color(&theme.Comment.unwrap_or_default());
 
         let layout = Layout::default_single_line().v_align(wgpu_glyph::VerticalAlign::Center);
 
-        // Update gutter width
-        let max_line_number_on_screen = buf_view.visible_top() + buf_view.size.rows as usize;
-        self.gutter_width_px = calculate_gutter_width(&self.font, &self.font_scale, max_line_number_on_screen.max(buffer.lines.len()));
+        self.gutter_width_px = calculate_gutter_width(&self.font, &self.font_scale, total.max(1));
 
+        let cursor_line = core.cursor_pos().line;
+        let use_relative = config.opt.relative_numbers.unwrap_or(false);
 
-        // Clear previous queued text
-        // self.glyph_brush.queue_unbounded(Section { ..Default::default() });
-        
-        let use_relative = config.opt.relative_numbers.unwrap();
+        for i in 0..window.height {
+            let buffer_row = i + window.top;
+            if buffer_row >= total {
+                break;
+            }
 
-        for i in 0..(buf_view.size.rows as usize) {
-            // let line_number_ = (i + buf_view.visible_top() + 1).to_string(); // Line numbers are 1-based
-            let buffer_row = i + buf_view.visible_top();
             let mut color: [f32; 4] = [
                 normal_line_color.r as f32,
                 normal_line_color.g as f32,
@@ -70,8 +68,8 @@ impl Layer for GutterLayer {
                 normal_line_color.a as f32,
             ];
 
-            let line_number: i32 = if use_relative {
-                let dist = (buf_view.cursor.row as i32 - buffer_row as i32).abs();
+            let line_number: usize = if use_relative {
+                let dist = cursor_line.abs_diff(buffer_row);
                 if dist == 0 {
                     color = [
                         current_line_color.r as f32,
@@ -79,17 +77,25 @@ impl Layer for GutterLayer {
                         current_line_color.b as f32,
                         current_line_color.a as f32,
                     ];
-                    (buffer_row + 1) as i32
+                    buffer_row + 1
                 } else {
                     dist
                 }
             } else {
-                (buffer_row + 1) as i32
+                if buffer_row == cursor_line {
+                    color = [
+                        current_line_color.r as f32,
+                        current_line_color.g as f32,
+                        current_line_color.b as f32,
+                        current_line_color.a as f32,
+                    ];
+                }
+                buffer_row + 1
             };
 
             // Align to the right of the gutter
             let x_pos = self.gutter_width_px - 5.0; // 5px padding from right
-            let y_pos = status_bar_height() + (self.font_scale + 2.0) * i as f32 + (self.font_scale / 2.0); // Center text vertically in line
+            let y_pos = status_bar_height() + line_height() * i as f32 + (self.font_scale / 2.0); // Center text vertically in line
 
             self.glyph_brush.queue(Section {
                 screen_position: (x_pos, y_pos),

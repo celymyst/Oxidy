@@ -471,3 +471,67 @@ fn parse_keys_notation() {
     assert_eq!(k[3].key, Key::Char('<'));
     assert_eq!(parse_keys("<nonsense>").len(), 10);
 }
+
+
+#[test]
+fn undo_after_append_returns_to_the_insert_position() {
+    let mut e = ed("    // foo bar foo");
+    e.feed_keys("A bar<Esc>u");
+    assert_eq!(e.cursor_pos().col, 17);
+}
+
+#[test]
+fn undo_after_insert_at_cursor_keeps_the_column() {
+    let mut e = ed("hello world");
+    e.feed_keys("wixyz<Esc>u");
+    assert_eq!(e.cursor_pos().col, 6);
+}
+
+#[test]
+fn undo_after_open_line_returns_to_the_old_line() {
+    let mut e = ed("one\ntwo");
+    e.feed_keys("onew<Esc>u");
+    assert_eq!(e.cursor_pos().line, 0);
+}
+
+#[test]
+fn open_or_new_makes_an_empty_document_for_a_missing_file() {
+    let dir = std::env::temp_dir().join(format!("oxidy-core-new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("missing.txt");
+    let mut e = ed("");
+    e.open_or_new(path.to_str().unwrap()).unwrap();
+    assert_eq!(e.text().to_string(), "");
+    assert_eq!(e.doc().path.as_deref(), Some(path.as_path()));
+    assert!(e.message().map(|m| m.text.contains("[New]")).unwrap_or(false));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn scroll_lines_moves_the_view_and_keeps_the_cursor_inside() {
+    let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    let mut e = ed(&body);
+    e.set_viewport(10, 40);
+    e.scroll_lines(20);
+    let top = e.w().top;
+    assert!(top >= 15, "top was {top}");
+    let c = e.cursor_pos().line;
+    assert!(c >= top && c < top + 10, "cursor {c} outside {top}..{}", top + 10);
+    e.scroll_lines(-1000);
+    assert_eq!(e.w().top, 0);
+}
+
+#[test]
+fn edit_refuses_to_leave_a_modified_buffer() {
+    let mut e = ed("abc");
+    e.feed_keys("x:e other.txt<Enter>");
+    assert!(e.take_effects().is_empty());
+    assert!(e.message().map(|m| m.error && m.text.starts_with("E37")).unwrap_or(false));
+}
+
+#[test]
+fn edit_bang_opens_even_when_modified() {
+    let mut e = ed("abc");
+    e.feed_keys("x:e! other.txt<Enter>");
+    assert_eq!(e.take_effects(), vec![Effect::Open("other.txt".to_string())]);
+}

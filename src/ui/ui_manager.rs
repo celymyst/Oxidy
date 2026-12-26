@@ -15,6 +15,11 @@ impl UiManager {
         return 1;
     }
 
+    /// Rows below the text that the command line and messages use.
+    pub fn bottom_offset(&self) -> usize {
+        return 1;
+    }
+
     pub fn add(&mut self, element: impl UiElement + 'static) {
         self.elements.push(Box::new(element));
     }

@@ -7,8 +7,9 @@ use super::{Layer, get_font};
 use crate::plugins::config::Config;
 use crate::core::editor::Editor;
 use crate::ui::ui_manager::UiManager;
-use crate::core::types::EditorMode;
-use crate::render::gui::utils::{calculate_gutter_width, status_bar_height};
+use crate::ui::command_line::Command;
+use crate::render::gui::utils::{bottom_bar_height, glyph_advance, line_height, status_bar_height, text_origin_x};
+use oxidy_core::{CursorStyle, Mode};
 
 pub struct CursorLayer {
     pipeline: wgpu::RenderPipeline,
@@ -70,29 +71,6 @@ impl CursorLayer {
             multiview: None,
             cache: None,
         })
-    }
-
-    /// Calculates the pixel X position for the caret on a given line and column.
-    fn caret_x_for_line(&self, line: &str, col: usize, start_x: f32) -> f32 {
-        let scaled_font = self.font.as_scaled(self.font_scale);
-        let mut x = start_x;
-        let mut prev_gid: Option<ab_glyph::GlyphId> = None;
-
-        for (i, ch) in line.chars().enumerate() {
-            if i == col {
-                break;
-            }
-
-            let gid = scaled_font.glyph_id(ch);
-
-            if let Some(prev) = prev_gid {
-                x += scaled_font.kern(prev, gid);
-            }
-            x += scaled_font.h_advance(gid);
-
-            prev_gid = Some(gid);
-        }
-        x
     }
 
     /// Update cursor vertex buffer for this frame.
@@ -163,36 +141,37 @@ impl Layer for CursorLayer {
     fn update(
         &mut self,
         editor: &Editor,
-        _ui: &UiManager,
+        ui: &UiManager,
         _config: &Config,
         _device: &Device,
         queue: &Queue,
-        _surface_size: PhysicalSize<u32>,
+        surface_size: PhysicalSize<u32>,
     ) {
-        let buf_view = editor.active_view().unwrap();
-        let buffer = editor.active_buffer().unwrap();
-        
-        match buf_view.mode {
-            EditorMode::Insert | EditorMode::Command => {
-                self.cursor_width_px = 2.0;
-            }
-            EditorMode::Normal => {
-                self.cursor_width_px = 12.0;
-            }
-        }
-        let max_line_number_on_screen = buf_view.visible_top() + buf_view.size.rows as usize;
-        let mut cursor_x_px = 20.0 + calculate_gutter_width(&self.font, &self.font_scale, max_line_number_on_screen);
+        let core = &editor.core;
+        let advance = glyph_advance(&self.font);
 
-        if let Some(line) = buffer.lines.get(buf_view.cursor.row) {
-            cursor_x_px = self.caret_x_for_line(line, buf_view.cursor.col, cursor_x_px);
+        // while a `:` or `/` prompt is open the cursor sits in the bottom bar
+        if let (Mode::Cmdline(_), Some(command)) = (core.mode(), ui.get::<Command>()) {
+            let x = 20.0 + advance * (command.cursor_column() as f32 - 1.0);
+            let top = surface_size.height as f32 - bottom_bar_height() + 8.0;
+            self.update_cursor_buffer(queue, x, top, top + self.font_scale, 2.0);
+            return;
         }
 
-        // TODO: These Y positions should be calculated dynamically from font metrics and line spacing
-        // matching what the TextLayer uses.
-        let line_top = status_bar_height() + (self.font_scale + 2.0) * (buf_view.cursor.row - buf_view.scroll.vertical) as f32;
-        let line_bottom = line_top + self.font_scale; // approximate line height
+        let window = core.w();
+        let pos = core.cursor_pos();
+        let display = core.text().display_col(pos.line, pos.col, core.opts.tab_width);
+        let x = text_origin_x(&self.font, editor.line_count())
+            + display.saturating_sub(window.left) as f32 * advance;
 
-        self.update_cursor_buffer(queue, cursor_x_px, line_top, line_bottom, self.cursor_width_px);
+        let line_top = status_bar_height() + line_height() * pos.line.saturating_sub(window.top) as f32;
+        let line_bottom = line_top + self.font_scale;
+
+        match core.cursor_style() {
+            CursorStyle::Block => self.update_cursor_buffer(queue, x, line_top, line_bottom, advance),
+            CursorStyle::Bar => self.update_cursor_buffer(queue, x, line_top, line_bottom, self.cursor_width_px),
+            CursorStyle::Underline => self.update_cursor_buffer(queue, x, line_bottom - 3.0, line_bottom, advance),
+        }
     }
 
     fn draw(

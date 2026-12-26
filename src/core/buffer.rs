@@ -1,33 +1,7 @@
-use std::collections::HashMap;
+use crate::core::types::ScrollOffset;
 
-use crate::core::types::{Size, EditorMode, BufferId, Cursor, ScrollOffset, ViewId};
-use crate::core::highlighter::Highlighter;
-
-
-#[derive(Debug, Clone)]
-pub struct Selection {} // TODO: Support selections
-
-#[derive(Debug, Clone)]
-pub struct BufferView {
-    pub id: ViewId,
-    pub buffer: BufferId,
-    pub cursor: Cursor,
-    pub scroll: ScrollOffset,
-    pub selection: Option<Selection>,
-    pub size: Size,
-    pub mode: EditorMode,
-    pub highlighter: Highlighter
-}
-
-pub enum BufferLocation {
-    Top,
-    Bottom,
-    StartLine,
-    EndLine,
-    PreviousWord,
-    NextWord
-}
-
+/// A copy of the open document's lines, handed to the LSP client and plugins.
+/// The live text lives in `oxidy_core::Editor`.
 #[derive(Debug, Clone)]
 pub struct Buffer {
     pub lines: Vec<String>,
@@ -53,42 +27,11 @@ impl Buffer {
         self.lines.get(absolute).map(|s| s.as_str())
     }
 
-    pub fn set(&mut self, lines: Vec<String>, path: String) {
-        self.lines = lines;
-        self.path = path;
-    }
-
     pub fn len(&self) -> usize {
         self.lines.len()
     }
 
     pub fn line(&self, row: usize) -> Option<&str> {
         self.lines.get(row).map(|s| s.as_str())
-    }
-}
-
-impl BufferView {
-    pub fn new(id: ViewId, buffer: BufferId, size: Size) -> Self {
-        let highlighter = Highlighter::new(HashMap::new());
-
-        Self {
-            id,
-            buffer,
-            size,
-
-            cursor: Cursor { row: 0, col: 0 },
-            scroll: ScrollOffset { horizontal: 0, vertical: 0 },
-            selection: None,
-            mode: EditorMode::Normal,
-            highlighter
-        }
-    }
-
-    pub fn visible_top(&self) -> usize {
-        self.scroll.vertical
-    }
-
-    pub fn visible_bottom(&self) -> usize {
-        self.scroll.vertical + (self.size.rows as usize).saturating_sub(1)
     }
 }

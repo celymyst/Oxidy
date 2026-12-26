@@ -6,16 +6,15 @@ use winit::dpi::PhysicalSize;
 
 use std::sync::Arc;
 
-use crate::core::buffer::{Buffer, BufferView};
-use crate::core::highlighter::Highlighter;
 use crate::plugins::config::Config;
-use crate::core::types::{EditorMode, Size, ViewId};
+use crate::core::types::Size;
 use crate::render::{RenderCell, Grid, Rect};
 use crate::ui::ui_manager::UiManager;
 use crate::core::editor::Editor;
 
-use crate::render::gui::layer::{Layer, background::BackgroundLayer, text::TextLayer, gutter::GutterLayer, cursor::CursorLayer, ui::UiLayer};
-use crate::render::gui::utils::{hex_to_wgpu_color, srgb_to_linear};
+use crate::render::gui::layer::{Layer, get_font, background::BackgroundLayer, highlight::HighlightLayer, text::TextLayer, gutter::GutterLayer, cursor::CursorLayer, ui::UiLayer};
+use crate::render::gui::utils::{hex_to_wgpu_color, srgb_to_linear, bottom_bar_height, glyph_advance, line_height, status_bar_height, text_origin_x};
+use wgpu_glyph::ab_glyph::FontArc;
 use crate::render::Renderer;
 
 pub struct WgpuRenderer {
@@ -27,6 +26,7 @@ pub struct WgpuRenderer {
     pub render_format: TextureFormat,
 
     pub size: PhysicalSize<u32>,
+    font: FontArc,
 
     layers: Vec<Box<dyn Layer>>,
 }
@@ -86,6 +86,7 @@ impl WgpuRenderer {
 
         let mut layers: Vec<Box<dyn Layer>> = Vec::new();
         layers.push(Box::new(BackgroundLayer::new(&device, render_format)));
+        layers.push(Box::new(HighlightLayer::new(&device, render_format)));
         layers.push(Box::new(GutterLayer::new(&device, render_format)));
         layers.push(Box::new(TextLayer::new(&device, render_format)));
         layers.push(Box::new(UiLayer::new(&device, render_format)));
@@ -103,6 +104,7 @@ impl WgpuRenderer {
             staging_belt,
             render_format,
             size: inner_size,
+            font: get_font(),
             layers,
         }
     }
@@ -184,6 +186,16 @@ impl Renderer for WgpuRenderer {
                 layer.resize(self.size);
             }
         }
+    }
+
+    fn text_viewport(&self, line_count: usize, _top_offset: usize, _bottom_offset: usize) -> (usize, usize) {
+        let height = self.size.height as f32 - status_bar_height() - bottom_bar_height();
+        let rows = (height / line_height()).floor().max(1.0) as usize;
+
+        let width = self.size.width as f32 - text_origin_x(&self.font, line_count) - 20.0;
+        let cols = (width / glyph_advance(&self.font)).floor().max(1.0) as usize;
+
+        (rows, cols)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

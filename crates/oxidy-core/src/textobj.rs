@@ -55,7 +55,7 @@ fn word(t: &Text, cur: usize, big: bool, inner: bool, count: usize) -> Option<Re
         }
         return Some(Region::Chars { start: s, end: e });
     }
-    let mut had_trailing = false;
+    let had_trailing;
     if c0 == Class::Blank {
         // whitespace plus the word that follows
         if e < le {
@@ -102,7 +102,7 @@ fn paragraph(t: &Text, cur: usize, inner: bool, count: usize) -> Option<Region> 
         first -= 1;
     }
     let mut last = line;
-    let mut grow = |last: &mut usize, kind: bool| {
+    let grow = |last: &mut usize, kind: bool| {
         while *last + 1 < lines && is_blank_line(*last + 1) == kind {
             *last += 1;
         }

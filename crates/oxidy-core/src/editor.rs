@@ -226,13 +226,32 @@ impl Editor {
     /// Open a file into the active window.
     pub fn open(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let doc = Document::open(path)?;
+        self.show(doc);
+        Ok(())
+    }
+
+    /// Like `open`, but a missing file becomes an empty document that is
+    /// created on the first write.
+    pub fn open_or_new(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        let is_new = matches!(std::fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        let doc = Document::open(path)?;
+        self.show(doc);
+        if is_new {
+            self.set_message(format!("\"{}\" [New]", path.display()));
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, doc: Document) {
         self.docs.push(doc);
         let i = self.docs.len() - 1;
         let (h, w) = (self.wins[self.active].height, self.wins[self.active].width);
         self.wins[self.active] = Window::new(i);
         self.wins[self.active].height = h;
         self.wins[self.active].width = w;
-        Ok(())
+        self.mode = Mode::Normal;
+        self.insert = None;
     }
 
     // ----- accessors -----
@@ -392,6 +411,11 @@ impl Editor {
         self.msg = Some(Message { text: text.into(), error: false });
     }
 
+    /// Shows an error message on the message line.
+    pub fn report_error(&mut self, text: impl Into<String>) {
+        self.msg = Some(Message { text: text.into(), error: true });
+    }
+
     pub(crate) fn error(&mut self, text: impl Into<String>) {
         self.msg = Some(Message { text: text.into(), error: true });
         self.failed = true;
@@ -517,6 +541,11 @@ impl Editor {
     pub(crate) fn begin_tx(&mut self) {
         let c = self.cursor();
         self.doc_mut().begin_tx(c);
+    }
+
+    pub(crate) fn retarget_tx(&mut self) {
+        let c = self.cursor();
+        self.doc_mut().retarget_tx(c);
     }
 
     pub(crate) fn finish_tx(&mut self) {

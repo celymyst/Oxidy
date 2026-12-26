@@ -35,7 +35,11 @@ pub struct Theme {
 
     pub String: Option<String>,
     pub Number: Option<String>,
-    pub Regexp: Option<String>
+    pub Regexp: Option<String>,
+
+    pub Selection: Option<String>,
+    pub SearchMatch: Option<String>,
+    pub SearchCurrent: Option<String>,
 }
 
 impl Default for Theme {
@@ -69,7 +73,11 @@ impl Default for Theme {
 
             String:          Some("#90b99f".to_string()),
             Number:          Some("#e29eca".to_string()),
-            Regexp:          Some("#e29eca".to_string())
+            Regexp:          Some("#e29eca".to_string()),
+
+            Selection:       Some("#2e2850".to_string()),
+            SearchMatch:     Some("#2b2416".to_string()),
+            SearchCurrent:   Some("#e3b062".to_string()),
         }
     }
 }
@@ -166,6 +174,10 @@ impl Theme {
             String: self.String.clone().or(base.String.clone()),
             Number: self.Number.clone().or(base.Number.clone()),
             Regexp: self.Regexp.clone().or(base.Regexp.clone()),
+
+            Selection: self.Selection.clone().or(base.Selection.clone()),
+            SearchMatch: self.SearchMatch.clone().or(base.SearchMatch.clone()),
+            SearchCurrent: self.SearchCurrent.clone().or(base.SearchCurrent.clone()),
         }
     }
 
@@ -185,5 +197,36 @@ impl Theme {
         let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or_default();
 
         Color::Rgb { r, g, b }
+    }
+
+    fn color_of(hex: &Option<String>, fallback: (u8, u8, u8)) -> Color {
+        let (r, g, b) = hex
+            .as_ref()
+            .map(|h| h.trim_start_matches('#'))
+            .filter(|h| h.len() >= 6 && h.is_char_boundary(6))
+            .and_then(|h| {
+                Some((
+                    u8::from_str_radix(&h[0..2], 16).ok()?,
+                    u8::from_str_radix(&h[2..4], 16).ok()?,
+                    u8::from_str_radix(&h[4..6], 16).ok()?,
+                ))
+            })
+            .unwrap_or(fallback);
+        Color::Rgb { r, g, b }
+    }
+
+    /// Background of the visual selection.
+    pub fn selection(&self) -> Color {
+        Self::color_of(&self.Selection, (0x2e, 0x28, 0x50))
+    }
+
+    /// Background of search matches other than the one under the cursor.
+    pub fn search_match(&self) -> Color {
+        Self::color_of(&self.SearchMatch, (0x2b, 0x24, 0x16))
+    }
+
+    /// Background of the search match the cursor is on.
+    pub fn search_current(&self) -> Color {
+        Self::color_of(&self.SearchCurrent, (0xe3, 0xb0, 0x62))
     }
 }

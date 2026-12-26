@@ -24,6 +24,10 @@ impl CommandManager {
         self.commands.insert(cmd.name.clone(), cmd);
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.commands.contains_key(name)
+    }
+
     pub fn execute(&mut self, name: &str, args: Vec<String>, editor: &mut Editor) -> Result<()> {
         if let Some(cmd) = self.commands.get(name) {
             let _ = (cmd.execute)(editor, args);

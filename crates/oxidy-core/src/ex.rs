@@ -193,6 +193,9 @@ impl Editor {
                     self.effects.push_back(Effect::Quit { force: true });
                 }
             }
+            "e" | "edit" if !bang && self.doc().is_modified() => {
+                self.error("E37: No write since last change (add ! to override)");
+            }
             "e" | "edit" => {
                 if args.is_empty() {
                     if let Some(p) = self.doc().path.clone() {

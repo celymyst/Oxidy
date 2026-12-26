@@ -218,18 +218,73 @@ impl Highlighter {
         }
 
         if deleted_cols > 0 || inserted_cols > 0 {
-            let new_off = (inserted_cols as isize) - (deleted_cols as isize);
+            let del_end = start_col + deleted_cols;
+            let delta = inserted_cols as isize - deleted_cols as isize;
             if let Some(line_tokens) = tokens.get_mut(start_row) {
+                // tokens that began inside the removed text are gone; the next
+                // LSP response restores the ones that were cut in half
+                line_tokens.retain(|t| !(t.offset >= start_col && t.offset < del_end));
                 for token in line_tokens.iter_mut() {
-                    if token.offset >= start_col {
-                        token.offset = (token.offset as isize + new_off) as usize;
+                    if token.offset >= del_end {
+                        token.offset = (token.offset as isize + delta).max(0) as usize;
                     }
                 }
             }
-            
         }
 
         self.cache.borrow_mut().clear();
+    }
+
+    /// A line break and `indent` blank columns were typed at `col` of `row`.
+    /// Tokens from `col` on move to the new row below.
+    pub fn split_row(&self, row: usize, col: usize, indent: usize) {
+        let mut tokens = self.tokens.borrow_mut();
+        if row >= tokens.len() {
+            return;
+        }
+        let line = std::mem::take(&mut tokens[row]);
+        let (mut left, mut right): (Vec<Token>, Vec<Token>) = (Vec::new(), Vec::new());
+        for mut t in line {
+            let len = t.text.chars().count();
+            if t.offset + len <= col {
+                left.push(t);
+            } else if t.offset >= col {
+                t.offset = t.offset - col + indent;
+                right.push(t);
+            } else {
+                let keep = col - t.offset;
+                let tail: String = t.text.chars().skip(keep).collect();
+                right.push(Token { row: row + 1, text: tail, offset: indent, style: t.style });
+                t.text = t.text.chars().take(keep).collect();
+                left.push(t);
+            }
+        }
+        tokens[row] = left;
+        tokens.insert(row + 1, right);
+        Self::renumber(&mut tokens, row);
+        self.cache.borrow_mut().clear();
+    }
+
+    /// `old_rows` rows starting at `start_row` were replaced by `new_rows`
+    /// rows. The new rows have no tokens until the next LSP response.
+    pub fn reshape_rows(&self, start_row: usize, old_rows: usize, new_rows: usize) {
+        let mut tokens = self.tokens.borrow_mut();
+        if tokens.is_empty() {
+            return;
+        }
+        let start = start_row.min(tokens.len());
+        let end = (start + old_rows).min(tokens.len());
+        tokens.splice(start..end, std::iter::repeat_with(Vec::new).take(new_rows));
+        Self::renumber(&mut tokens, start);
+        self.cache.borrow_mut().clear();
+    }
+
+    fn renumber(tokens: &mut Vec<Vec<Token>>, from: usize) {
+        for (row, line) in tokens.iter_mut().enumerate().skip(from) {
+            for t in line.iter_mut() {
+                t.row = row;
+            }
+        }
     }
 
     pub fn get_tokens(&self, row: usize) -> Option<Vec<Token>> {

@@ -1,15 +1,12 @@
-use std::io::{self, Read};
-use std::sync::mpsc::Sender;
-use std::fs::File;
-use std::time::Duration;
 use std::collections::HashMap;
+use std::io;
+use std::sync::mpsc::Sender;
 
-use unicode_segmentation::UnicodeSegmentation;
+use oxidy_core::{Effect, KeyEvent, TextChange};
 
-use crate::core::buffer::{Buffer, BufferView};
-use crate::core::types::{BufferId, ViewId, Direction};
-use crate::core::commands::EditorAction;
-use crate::core::types::{EditorEvent, EditorMode, Size, Token};
+use crate::core::buffer::Buffer;
+use crate::core::highlighter::Highlighter;
+use crate::core::types::{BufferId, EditorEvent, Token};
 
 #[macro_export]
 macro_rules! elog {
@@ -25,328 +22,129 @@ macro_rules! notify {
     }};
 }
 
+/// The editor as the app and the renderers see it.
+///
+/// Text, cursor, modes and every vim command live in `oxidy_core::Editor`.
+/// This type adds what the core does not know about: syntax tokens, the
+/// event channel to the app, and the effects the core hands back.
 pub struct Editor {
-    buffers: HashMap<BufferId, Buffer>,
-    views: HashMap<ViewId, BufferView>,
-    active_view: ViewId,
-
-    pub event_sender: Sender<EditorEvent>
+    pub core: oxidy_core::Editor,
+    pub highlighter: Highlighter,
+    pub event_sender: Sender<EditorEvent>,
+    /// Ex commands the core did not recognise, waiting for the command manager.
+    pub pending_ex: Vec<String>,
+    /// Paths from `:e`, waiting for the app to open them.
+    pub pending_open: Vec<String>,
 }
 
 impl Editor {
     pub fn new(event_sender: Sender<EditorEvent>) -> Self {
         Self {
-            buffers: HashMap::new(),
-            views: HashMap::new(),
-            active_view: ViewId(0),
-            event_sender
+            core: oxidy_core::Editor::new(),
+            highlighter: Highlighter::new(HashMap::new()),
+            event_sender,
+            pending_ex: Vec::new(),
+            pending_open: Vec::new(),
         }
     }
 
-    pub fn handle_action(&mut self, action: &EditorAction) {
-        match action {
-            EditorAction::MoveCursor(dir) => {
-                if let Some(view) = self.views.get_mut(&self.active_view) {
-                    if view.mode == EditorMode::Command {
-                        match dir {
-                            Direction::Left => {
-                                self.event_sender.send(EditorEvent::CommandCursorMoved(-1));
-                            }
-                            Direction::Right => {
-                                self.event_sender.send(EditorEvent::CommandCursorMoved(1));
-                            }
-                            _ => {}
-                        }
-                        return
-                    }
+    /// Opens `path`. A path that does not exist yet becomes an empty document
+    /// that is created on the first `:w`.
+    pub fn open_path(&mut self, path: &str) -> io::Result<()> {
+        self.core.open_or_new(path)?;
+        self.highlighter = Highlighter::new(HashMap::new());
+        Ok(())
+    }
 
-                    match dir {
-                        Direction::Up => self.move_cursor_up(),
-                        Direction::Down => self.move_cursor_down(),
-                        Direction::Left => self.move_cursor_left(),
-                        Direction::Right => self.move_cursor_right(),
-                    }
+    /// Feeds one key to the vim engine, then passes on what it changed.
+    pub fn feed_key(&mut self, key: KeyEvent) {
+        self.core.feed_key(key);
+        self.sync();
+    }
+
+    /// Scrolls the view, for the mouse wheel.
+    pub fn scroll_lines(&mut self, delta: isize) {
+        self.core.scroll_lines(delta);
+    }
+
+    fn sync(&mut self) {
+        let changes = self.core.doc_mut().drain_changes();
+        if !changes.is_empty() {
+            for change in &changes {
+                self.shift_tokens(change);
+            }
+            let _ = self.event_sender.send(EditorEvent::RequestDeltaSemantics);
+        }
+
+        for effect in self.core.take_effects() {
+            match effect {
+                Effect::Quit { .. } => {
+                    let _ = self.event_sender.send(EditorEvent::QuitRequested);
                 }
-            }
-            EditorAction::InsertCommandChar(ch) => {
-                self.event_sender.send(EditorEvent::CommandCharInserted(*ch));
-            }
-            EditorAction::InsertChar(ch) => {
-                let view = self.views.get(&self.active_view).unwrap();
-                if let Some(buffer) = self.buffers.get_mut(&view.buffer) {
-                    if let Some(line) = buffer.lines.get_mut(view.cursor.row) {
-                        // check if cursor is inside char (unicode)
-                        let byte_idx = line.char_indices()
-                            .nth(view.cursor.col)
-                            .map(|(i, _)| i)
-                            .unwrap_or_else(|| line.len());
-                        line.insert(byte_idx, *ch);
-                        buffer.version += 1;
-                        view.highlighter.apply_edit(
-                            view.cursor.row,
-                            view.cursor.col,
-                            0,
-                            0,
-                            0,
-                            1
-                        );
-                        self.move_cursor_right();
-
-                        self.event_sender.send(EditorEvent::RequestDeltaSemantics);
-                    }
+                Effect::Saved(doc) => {
+                    let _ = self.event_sender.send(EditorEvent::SaveRequested(BufferId(doc as u64)));
                 }
+                Effect::Open(path) => self.pending_open.push(path),
+                Effect::Ex(line) => self.pending_ex.push(line),
             }
-            EditorAction::DeleteCommandChar => {
-                self.event_sender.send(EditorEvent::CommandCharDeleted);
-            }
-            EditorAction::DeleteChar => {
-                let view = self.views.get_mut(&self.active_view).unwrap();
-                if let Some(buffer) = self.buffers.get_mut(&view.buffer) {
-                    let line_index = view.cursor.row;
-                    let mut new_col = view.cursor.col;
-                    let mut move_up = false;
-
-                    if view.cursor.col == 0 {
-                        if line_index > 0 {
-                            // split the slice to borrow both lines safely
-                            let (before, after) = buffer.lines.split_at_mut(line_index);
-                            let prev = &mut before[line_index - 1];
-                            let curr = &mut after[0];
-                            new_col = prev.clone().len();
-                            prev.push_str(curr);
-                            buffer.lines.remove(line_index);
-                            move_up = true;
-
-                            view.highlighter.apply_edit(
-                                view.cursor.row,
-                                view.cursor.col,
-                                1,
-                                0,
-                                0,
-                                0
-                            );
-                        }
-                    } else if let Some(line) = buffer.lines.get_mut(line_index) {
-                        if view.cursor.col <= line.len() {
-                            let byte_idx = line.char_indices()
-                                .nth(view.cursor.col - 1)
-                                .map(|(i, _)| i)
-                                .unwrap_or_else(|| line.len());
-                            line.remove(byte_idx);
-                            new_col -= 1;
-
-                            view.highlighter.apply_edit(
-                                view.cursor.row,
-                                view.cursor.col,
-                                0,
-                                1,
-                                0,
-                                0
-                            );
-                        }
-                    }
-                    buffer.version += 1; 
-                    
-                    view.cursor.col = new_col;
-                    if move_up { self.move_cursor_up(); }
-
-                    self.event_sender.send(EditorEvent::RequestDeltaSemantics);
-                }
-            }
-            EditorAction::InsertNewline => {
-                let view = self.views.get_mut(&self.active_view).unwrap();
-                if let Some(buffer) = self.buffers.get_mut(&view.buffer) {
-                    if view.cursor.row >= buffer.lines.len() {
-                        return;
-                    }
-
-                    // Take ownership of the current line (no borrow remains)
-                    let line = buffer.lines.remove(view.cursor.row);
-
-                    if view.cursor.col < line.len() {
-                        let (first, second) = line.split_at(view.cursor.col);
-
-                        buffer.lines.insert(view.cursor.row, first.to_string());
-                        buffer.lines.insert(view.cursor.row + 1, second.to_string());
-                    } else {
-                        // cursor at end → insert empty line
-                        buffer.lines.insert(view.cursor.row, line);
-                        buffer.lines.insert(view.cursor.row + 1, String::new());
-                    }
-                    buffer.version += 1;
-
-                    view.highlighter.apply_edit(
-                        view.cursor.row,
-                        view.cursor.col,
-                        0,
-                        0,
-                        1,
-                        0
-                    );
-
-                    view.cursor.row += 1;
-                    view.cursor.col = 0;
-
-                    self.event_sender.send(EditorEvent::RequestDeltaSemantics);
-                }
-            }
-            EditorAction::ChangeMode(mode) => {
-                if let Some(view) = self.views.get_mut(&self.active_view) {
-                    view.mode = mode.clone();
-                }
-
-                match mode {
-                    EditorMode::Command => { self.event_sender.send(EditorEvent::ShowCommand); },
-                    EditorMode::Normal => { self.event_sender.send(EditorEvent::HideCommand); },
-                    _ => {}
-                }
-            }
-            EditorAction::ExecuteCommand => {
-                self.event_sender.send(EditorEvent::ExecuteCommand);
-            }
-            EditorAction::SaveCurrentBuffer => {
-                if let Some(view) = self.views.get_mut(&self.active_view) {
-                    self.event_sender.send(EditorEvent::SaveRequested(view.buffer));
-                }
-            }
-            EditorAction::QuitRequested => {self.event_sender.send(EditorEvent::QuitRequested);},
-            _ => {}
         }
     }
 
-    pub fn open_buffer(&mut self, path: String, content: String, size: Size) {
-        let lines: Vec<String> = content
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
-            .split("\n")
-            .map(|s| s.to_string())
-            .collect();
+    /// Keeps syntax tokens roughly in place until the language server answers.
+    fn shift_tokens(&self, change: &TextChange) {
+        let removed_lines = change.removed.matches('\n').count();
+        let inserted_lines = change.inserted.matches('\n').count();
+        let (row, col) = (change.start.line, change.start.col);
 
-        let buffer_id = self.buffers.len();
-        let buffer = Buffer::new(lines, path);
-        
-        self.buffers.insert(BufferId(buffer_id as u64), buffer);
-
-        let view_id = ViewId(self.views.len() as u64);
-        let view = BufferView::new(view_id.clone(), BufferId(buffer_id as u64), size.clone());
-        
-        self.views.insert(view_id.clone(), view.clone());
-
-        /*
-        let file_type_index = path.to_string().rfind(".");
-        if let Some(file_type_index) = file_type_index {
-            let file_type = &path[file_type_index + 1..];
-
-            self.highlighter.init(file_type.to_string());
+        if removed_lines == 0 && inserted_lines == 0 {
+            self.highlighter.apply_edit(
+                row,
+                col,
+                0,
+                change.removed.chars().count(),
+                0,
+                change.inserted.chars().count(),
+            );
+        } else if change.removed.is_empty()
+            && inserted_lines == 1
+            && change.inserted.starts_with('\n')
+            && change.inserted[1..].chars().all(|c| c == ' ' || c == '\t')
+        {
+            self.highlighter.split_row(row, col, change.inserted[1..].chars().count());
+        } else {
+            self.highlighter.reshape_rows(row, removed_lines + 1, inserted_lines + 1);
         }
-        */
     }
 
     pub fn update_tokens(&mut self, tokens: Vec<Vec<Token>>) {
-        if let Some(view) = self.views.get(&self.active_view) {
-            view.highlighter.update_tokens(tokens);
-        }
+        self.highlighter.update_tokens(tokens);
     }
 
-    pub fn active_view(&self) -> Option<&BufferView> {
-        return self.views.get(&self.active_view)
+    /// Text of one line without its line break.
+    pub fn line(&self, row: usize) -> String {
+        self.core.text().line_string(row)
     }
 
-    pub fn active_buffer(&self) -> Option<&Buffer> {
-        if let Some(view) = self.active_view() {
-            return self.buffers.get(&view.buffer);
-        }
-        
-        eprintln!("NONE");
-        None
+    pub fn line_count(&self) -> usize {
+        self.core.text().line_count()
     }
 
-    pub fn views(&self) -> HashMap<ViewId, BufferView> {
-        return self.views.clone()
+    /// Path of the open document as the language server and plugins see it.
+    pub fn path(&self) -> String {
+        self.core
+            .doc()
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
     }
 
-    pub fn buffer(&self, id: &BufferId) -> Option<&Buffer> {
-        return self.buffers.get(id);
+    /// A copy of the document for code that wants plain lines.
+    pub fn snapshot(&self) -> Buffer {
+        let text = self.core.text();
+        let lines = (0..text.line_count()).map(|i| text.line_string(i)).collect();
+        let mut buffer = Buffer::new(lines, self.path());
+        buffer.version = self.core.doc().version as u32;
+        buffer
     }
-
-    fn move_cursor_up(&mut self) {
-        if let Some(view) = self.views.get_mut(&self.active_view) {
-            if view.cursor.row > 0 {
-                view.cursor.row -= 1;
-            }
-
-            if view.scroll.vertical == 0 { return }
-
-            if view.cursor.row < view.scroll.vertical {
-                view.scroll.vertical -= 1
-            }
-        }
-    }
-
-    fn move_cursor_down(&mut self) {
-        if let Some(view) = self.views.get_mut(&self.active_view) {
-            if view.cursor.row < self.buffers.get(&view.buffer).unwrap().lines.len() - 1 {
-                view.cursor.row += 1;
-            }
-
-            if view.cursor.row >= view.size.rows as usize + view.scroll.vertical {
-                view.scroll.vertical += 1;
-            }
-        }
-    }
-
-    fn move_cursor_left(&mut self) {
-        if let Some(view) = self.views.get_mut(&self.active_view) {
-            let line = self.buffers.get(&view.buffer).unwrap().line(view.cursor.row).unwrap();
-            if view.cursor.col >= line.len() {
-                view.cursor.col = line.len();
-            }
-
-            if view.cursor.col > 0 {
-                view.cursor.col -= 1;
-            }
-        }
-    }
-
-    fn move_cursor_right(&mut self) {
-        if let Some(view) = self.views.get_mut(&self.active_view) {
-            if let Some(line) = self.buffers.get(&view.buffer).unwrap().line(view.cursor.row) {
-                if view.cursor.col < line.graphemes(true).count() {
-                    view.cursor.col += 1;
-                }
-            }
-        }
-    }
-
-    /*
-    pub fn handle_command(&mut self, cmd: EditorCommand) -> io::Result<EditorEvent> {
-        match cmd {
-            EditorCommand::MoveUp => self.buffer.move_up(),
-            EditorCommand::MoveDown => self.buffer.move_down(),
-            EditorCommand::MoveLeft => self.buffer.move_left(),
-            EditorCommand::MoveRight => self.buffer.move_right(),
-            EditorCommand::ScrollDown => self.buffer.scroll_down(),
-            EditorCommand::ScrollUp => self.buffer.scroll_up(),
-            EditorCommand::JumpTo(loc) => self.buffer.jump_to(loc),
-            EditorCommand::InsertChar(c) => self.buffer.insert_char(c),
-            EditorCommand::InsertCommandChar(c) => {}
-            EditorCommand::Tab => {},
-            EditorCommand::Enter => self.buffer.insert_newline(),
-            EditorCommand::ChangeMode(mode) => {}
-            EditorCommand::Backspace => {
-                match self.mode {
-                    EditorMode::INSERT => self.buffer.delete_char(),
-                    EditorMode::COMMAND => {}
-                    _ => {}
-                }
-            }
-            EditorCommand::LeaveMode => {}
-            EditorCommand::RunCommand => {}
-            EditorCommand::Save => {}
-            EditorCommand::Quit => return Ok(EditorEvent::Exit),
-            _ => {}
-        }
-        Ok(EditorEvent::None)
-    }
-    */
 }

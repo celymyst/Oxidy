@@ -83,10 +83,13 @@ fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
     let input = Box::new(WgpuInput::new());
     
     let mut app = App::new(size, Box::new(wgpu_renderer), input);
+    app.register_commands();
 
     if let Some(input_file) = file_paths.first() {
         app.open_file(input_file.clone());
     }
+
+    let mut held = winit::keyboard::ModifiersState::empty();
 
     event_loop
         .run(move |event, elwt| {
@@ -127,39 +130,55 @@ fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
                     event: winit::event::WindowEvent::RedrawRequested,
                     ..
                 } => {
-                    app.step();
+                    if !app.step() {
+                        elwt.exit();
+                    }
+                }
+                winit::event::Event::WindowEvent {
+                    event: winit::event::WindowEvent::ModifiersChanged(new_modifiers),
+                    ..
+                } => {
+                    held = new_modifiers.state();
                 }
                 winit::event::Event::WindowEvent {
                     event: winit::event::WindowEvent::KeyboardInput { event: input_data, .. },
                     ..
                 } => {
-                    let key = match map_winit_key(&input_data.logical_key) {
+                    let (key, from_control_char) = match map_winit_key(&input_data.logical_key) {
                         Some(k) => k,
                         None => return, // unmapped key
                     };
-                    
-                    let now = Instant::now();
-                    let mut allow_move = true;
 
-                    const REPEAT_DELAY: Duration = Duration::from_millis(300);
+                    let now = Instant::now();
+
                     const REPEAT_RATE: Duration  = Duration::from_millis(40);
 
-                    // Check repeat map without holding a borrow across handle_input
-                    {
+                    // Only keys the OS repeats are throttled, so fast typing keeps every key.
+                    let allow_move = if input_data.repeat {
                         let last_movement = app.key_repeat.last_movement.get_or_insert_with(HashMap::new);
-                        allow_move = match last_movement.get(&key) {
+                        match last_movement.get(&key) {
                             Some(last) => now.duration_since(*last) >= REPEAT_RATE,
                             None => true,
-                        };
-                    }
+                        }
+                    } else {
+                        true
+                    };
 
                     match input_data.state {
                         ElementState::Pressed => {
+                            // On macOS, Option and a key types a different character, and
+                            // that character reaches us already composed. Treating it as
+                            // Alt+key would make `{` on a Norwegian layout a shortcut.
+                            let composed_by_alt = match key {
+                                Key::Char(c) => !c.is_ascii_alphanumeric(),
+                                _ => false,
+                            };
+
                             let modifiers = crate::keymap::event::Modifiers {
-                                shift: false,
-                                ctrl: false,
-                                alt: false,
-                                super_key: false,
+                                shift: held.shift_key(),
+                                ctrl: held.control_key() || from_control_char,
+                                alt: held.alt_key() && !composed_by_alt,
+                                super_key: held.super_key(),
                             };
 
                             let input = crate::keymap::event::InputEvent::Key {
@@ -180,7 +199,24 @@ fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
                             let last_movement = app.key_repeat.last_movement.get_or_insert_with(HashMap::new);
                             last_movement.remove(&key);
                         }
-                    }                
+                    }
+                }
+                winit::event::Event::WindowEvent {
+                    event: winit::event::WindowEvent::MouseWheel { delta, .. },
+                    ..
+                } => {
+                    let lines = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => -y,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / 28.0,
+                    };
+                    let whole = lines.round() as i32;
+                    if whole != 0 {
+                        let direction = if whole > 0 { Direction::Down } else { Direction::Up };
+                        for _ in 0..whole.abs() {
+                            app.handle_input(crate::keymap::event::InputEvent::Scroll(direction.clone()));
+                        }
+                        window.request_redraw();
+                    }
                 }
                 _ => {}
             }
@@ -190,28 +226,63 @@ fn gui_main(file_paths: Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
-fn map_winit_key(key: &winit::keyboard::Key) -> Option<Key> {
+/// Maps a window key to ours. The flag is true when the platform reported
+/// Ctrl+letter as a bare control character, as Windows does.
+fn map_winit_key(key: &winit::keyboard::Key) -> Option<(Key, bool)> {
     use winit::keyboard::{Key as WKey, NamedKey};
 
     match key {
-        WKey::Named(named) => match named {
-            NamedKey::ArrowUp => Some(Key::Up),
-            NamedKey::ArrowDown => Some(Key::Down),
-            NamedKey::ArrowLeft => Some(Key::Left),
-            NamedKey::ArrowRight => Some(Key::Right),
+        WKey::Named(named) => {
+            let mapped = match named {
+                NamedKey::ArrowUp => Key::Up,
+                NamedKey::ArrowDown => Key::Down,
+                NamedKey::ArrowLeft => Key::Left,
+                NamedKey::ArrowRight => Key::Right,
 
-            NamedKey::Backspace => Some(Key::Backspace),
-            NamedKey::Enter => Some(Key::Enter),
-            NamedKey::Escape => Some(Key::Esc),
-            NamedKey::Tab => Some(Key::Tab),
-            NamedKey::Space => Some(Key::Char(' ')),
+                NamedKey::Backspace => Key::Backspace,
+                NamedKey::Enter => Key::Enter,
+                NamedKey::Escape => Key::Esc,
+                NamedKey::Tab => Key::Tab,
+                NamedKey::Space => Key::Char(' '),
 
-            _ => None,
-        },
+                NamedKey::Home => Key::Home,
+                NamedKey::End => Key::End,
+                NamedKey::PageUp => Key::PageUp,
+                NamedKey::PageDown => Key::PageDown,
+                NamedKey::Delete => Key::Delete,
+                NamedKey::Insert => Key::Insert,
+
+                NamedKey::F1 => Key::F(1),
+                NamedKey::F2 => Key::F(2),
+                NamedKey::F3 => Key::F(3),
+                NamedKey::F4 => Key::F(4),
+                NamedKey::F5 => Key::F(5),
+                NamedKey::F6 => Key::F(6),
+                NamedKey::F7 => Key::F(7),
+                NamedKey::F8 => Key::F(8),
+                NamedKey::F9 => Key::F(9),
+                NamedKey::F10 => Key::F(10),
+                NamedKey::F11 => Key::F(11),
+                NamedKey::F12 => Key::F(12),
+
+                _ => return None,
+            };
+            Some((mapped, false))
+        }
 
         WKey::Character(s) => {
             // Defensive: ignore multi-char weirdness
-            s.chars().next().map(Key::Char)
+            let c = s.chars().next()?;
+
+            // Ctrl+A is U+0001 up to Ctrl+Z at U+001A
+            if (1..=26).contains(&(c as u32)) {
+                return Some((Key::Char((b'a' + (c as u8) - 1) as char), true));
+            }
+            if (c as u32) < 0x20 {
+                return None;
+            }
+
+            Some((Key::Char(c), false))
         }
 
         _ => None,

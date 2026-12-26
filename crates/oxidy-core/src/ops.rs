@@ -64,6 +64,19 @@ impl Editor {
         }
     }
 
+    /// Scrolls the view by `delta` lines, the way a mouse wheel does. A
+    /// positive delta moves the text up. The cursor stays inside the
+    /// scrolloff margin.
+    pub fn scroll_lines(&mut self, delta: isize) {
+        let n = delta.unsigned_abs();
+        if n == 0 {
+            return;
+        }
+        let s = if delta > 0 { Scroll::LineDown } else { Scroll::LineUp };
+        self.act_scroll(s, Some(n));
+        self.clamp_cursor();
+    }
+
     fn do_move(&mut self, m: Motion, count: Option<usize>) {
         let from = self.cursor();
         let Some(out) = self.eval_motion(m, count, false) else {
@@ -720,6 +733,10 @@ impl Editor {
                 }
                 opened = Some(indent);
             }
+        }
+        // Vim records the undo cursor at the first change, after `A`, `a` or `I` moved it.
+        if opened.is_none() {
+            self.retarget_tx();
         }
         self.enter_insert(n, false);
         if let Some(i) = &mut self.insert {

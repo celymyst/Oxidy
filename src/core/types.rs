@@ -39,18 +39,11 @@ pub enum Direction {
     Right
 }
 
+/// Things the editor tells the app about after handling a key.
 #[derive(PartialEq)]
 pub enum EditorEvent {
-    CursorMoved(Cursor),
-    CommandCursorMoved(isize),
-    BufferOpened(BufferId),
     SaveRequested(BufferId),
     QuitRequested,
-    CommandCharInserted(char),
-    CommandCharDeleted,
-    ExecuteCommand,
-    ShowCommand,
-    HideCommand,
     StartLsp(String),
     RequestDeltaSemantics,
     None

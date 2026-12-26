@@ -1,5 +1,4 @@
 pub mod event;
-pub mod vim;
 
 use std::collections::HashMap;
 

@@ -138,6 +138,16 @@ impl Document {
         }
     }
 
+    /// Moves the cursor that undo returns to, while the transaction has no
+    /// edits yet. Vim records it at the first change, not at the keystroke.
+    pub fn retarget_tx(&mut self, cursor: usize) {
+        if let Some(tx) = &mut self.tx {
+            if tx.edits.is_empty() {
+                tx.before = cursor;
+            }
+        }
+    }
+
     pub fn in_tx(&self) -> bool {
         self.tx.is_some()
     }
