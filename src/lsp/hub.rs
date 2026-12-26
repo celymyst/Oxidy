@@ -97,6 +97,8 @@ pub enum Event {
     Definition(Vec<Place>),
     Completion { path: PathBuf, items: Vec<Item> },
     Format { path: PathBuf, edits: Vec<TextEdit> },
+    /// The server answered a format request with an error.
+    FormatFailed { path: PathBuf, reason: String },
     Rename(Vec<FileEdit>),
     Actions(Vec<Action>),
     /// The server asks for edits, usually while it runs a command.
@@ -616,13 +618,20 @@ impl Hub {
         self.request(path, "textDocument/completion", Self::at(path, pos), Pending::Completion(path.to_path_buf()));
     }
 
-    pub fn format(&mut self, path: &Path, tab_size: usize) {
+    pub fn format(&mut self, path: &Path, tab_size: usize, insert_spaces: bool) {
         self.request(
             path,
             "textDocument/formatting",
-            json!({"textDocument": {"uri": uri_of(path)}, "options": {"tabSize": tab_size, "insertSpaces": true}}),
+            json!({"textDocument": {"uri": uri_of(path)}, "options": {"tabSize": tab_size, "insertSpaces": insert_spaces}}),
             Pending::Format(path.to_path_buf()),
         );
+    }
+
+    /// True when the server of this file can be asked to format it, or has not finished starting
+    /// and may be able to. Nothing is reported when it cannot.
+    pub fn can_format(&self, path: &Path) -> bool {
+        let Some(d) = self.docs.get(path) else { return false };
+        self.servers.get(&d.server).is_some_and(|s| !s.ready || capability(&s.caps, "textDocument/formatting"))
     }
 
     pub fn rename(&mut self, path: &Path, pos: Pos, name: &str) {
@@ -765,6 +774,11 @@ impl Hub {
                     if code != -32801 && code != -32802 && code != -32800 {
                         let text = err["message"].as_str().unwrap_or("request failed");
                         self.events.push_back(Event::Error(text.lines().next().unwrap_or("").to_string()));
+                    }
+                    // after the error, so the host can add to what that shows
+                    if let Pending::Format(p) = &kind {
+                        let reason = err["message"].as_str().unwrap_or("request failed").lines().next().unwrap_or("").to_string();
+                        self.events.push_back(Event::FormatFailed { path: p.clone(), reason });
                     }
                     if let Pending::Init(k) = kind {
                         self.servers.remove(&k);
@@ -1173,7 +1187,7 @@ mod tests {
         let (mut hub, dir, file, cfg) = setup("edit");
         hub.open(&file, "fn x() {}\n", &dir, &cfg);
 
-        hub.format(&file, 4);
+        hub.format(&file, 4, true);
         let edits = wait_for(&mut hub, |e| if let Event::Format { edits, .. } = e { Some(edits.clone()) } else { None });
         assert_eq!(edits[0].new_text, "FORMATTED");
 

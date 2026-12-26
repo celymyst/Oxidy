@@ -623,7 +623,7 @@ impl Editor {
 
     pub fn which_key(&self) -> Option<WhichKey> {
         if let Some(p) = &self.leader {
-            return leader::leader_view(p);
+            return self.leader_tree.view(p);
         }
         if matches!(self.mode, Mode::Normal | Mode::Visual(_)) {
             if let Some(op) = self.pending_op() {
@@ -729,16 +729,22 @@ impl Editor {
                 }
             }
             Key::Char(c) if !ev.mods.ctrl && !ev.mods.alt => {
-                let level = leader::walk(&path).unwrap_or(leader::ROOT);
-                match level.iter().find(|n| n.key == c) {
-                    Some(n) => match &n.kind {
+                let found = self
+                    .leader_tree
+                    .walk(&path)
+                    .unwrap_or(&self.leader_tree.root)
+                    .iter()
+                    .find(|n| n.key == c)
+                    .map(|n| n.kind.clone());
+                match found {
+                    Some(kind) => match kind {
                         Kind::Group(_) => {
                             path.push(c);
                             self.leader = Some(path);
                         }
-                        Kind::Run(line) => self.exec_ex(line),
-                        Kind::Prefill(text) => self.start_cmdline(CmdlineKind::Ex, text),
-                        Kind::Keys(keys) => self.feed_keys(keys),
+                        Kind::Run(line) => self.exec_ex(&line),
+                        Kind::Prefill(text) => self.start_cmdline(CmdlineKind::Ex, &text),
+                        Kind::Keys(keys) => self.feed_keys(&keys),
                     },
                     None => {
                         let mut shown = String::from("SPC");

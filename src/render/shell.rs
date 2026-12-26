@@ -416,7 +416,7 @@ fn paint_pane(
     let text_x = rect.x + gutter;
     let text_w = rect.w.saturating_sub(gutter);
     let body_h = rect.h.saturating_sub(1);
-    let tab = core.opts.tab_width;
+    let tab = core.tab_width_of(window.doc);
     let line_count = text.line_count();
     let cursor = core.window_cursor(win);
     let visual = active && matches!(core.mode(), Mode::Visual(_));

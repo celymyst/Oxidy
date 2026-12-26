@@ -13,7 +13,7 @@ crossterm = "0.29.0"
 dirs = "6.0.0"
 notify = "8.2.0"
 regex = "1.12.2"
-rhai = { version = "1.23.4", features = ["serde"] }
+rhai = { version = "1.23.4", features = ["serde", "internals"] }
 serde = "1.0.228"
 serde_json = "1.0.145"
 unicode-width = "0.2.2"

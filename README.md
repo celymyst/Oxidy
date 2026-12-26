@@ -67,29 +67,68 @@ A code action that only names a server command, such as typescript-language-serv
 
 ## Config
 
-`~/.config/oxidy/config.rhai` is a [Rhai](https://rhai.rs) script that fills in an `oxidy` object. Saving the file applies it right away, in both frontends. A script with an error leaves the running settings alone and the message appears in the echo line.
+`~/.config/oxidy/config.rhai` is a [Rhai](https://rhai.rs) script. `:config` opens it. Saving the file applies it right away, in both frontends. A script with an error leaves the running settings alone, and the message in the echo line names the line.
+
+```rhai
+set tab_size     = 4;
+set expand_tab   = true;
+set scroll_off   = 4;
+set numbers      = "relative";
+set ignore_case  = true;
+set smart_case   = true;
+set colorscheme  = "dusk";
+
+lang "make" {
+    set expand_tab = false;
+    set tab_size   = 8;
+}
+lang "rust" { set format_on_save = true; }
+
+theme "dusk" from "dark" {
+    set bg      = "#201008";
+    set fg      = "#f0e0d0";
+    set accent  = "#e3b062";
+    set keyword = "#a48cf0";
+}
+
+lsp "zig"  "zls";
+lsp "rust" "rust-analyzer";
+
+map i "jk" => "<Esc>";
+
+group  "g"   "git";
+leader "g d" "git diff" => ":gdiff";
+leader "f s" "save"     => ":w";
+```
+
+It is still a script, so `let`, `if`, `for` and `import` work around the statements.
+
+**Settings.** `set name = value;` at the top level takes `tab_size` (1 to 64), `expand_tab`, `autoindent`, `smart_indent`, `scroll_off`, `numbers` (`"off"`, `"absolute"` or `"relative"`), `ignore_case`, `smart_case`, `wrap_scan`, `natural_scroll`, `clipboard` and `colorscheme`. A name or value that does not fit is an error with the line, and a close name is offered: `line 2: `scrol_off` is not an editor setting, did you mean `scroll_off`?`. Every load starts from the defaults, so deleting a line puts that setting back. `:set` changes stay until the config changes that option.
+
+**Languages.** A `lang` block holds settings for the files of one language: `tab_size`, `expand_tab`, `autoindent`, `smart_indent` and `format_on_save`. The name is one of rust, python, typescript, javascript, go, c, cpp, swift, java, kotlin, zig, lua, ruby, php, sh, make, json, toml, yaml, markdown, html, css, sql and xml, or a file extension (`lang "nim"` covers `.nim`; a name that is neither gets a warning). Per-language settings beat the global ones, and a `:set` on the buffer beats both. `format_on_save` asks the language server to format the buffer before `:w`, `:wq`, `:x`, `:update` and the leader save. A server that does not answer within three seconds, or fails, does not stop the write, and the message says the file was not formatted. `:wa`, `:wqa` and `:xa` write without formatting. Formatting is one undo step.
+
+**Themes.** `theme "name" from "base" { ... }` starts from `dark`, `light` or a theme written earlier in the file, and changes the colors it lists. The keys are `bg`, `fg`, `accent` (the current search match, also used for accents in the bars), `comment`, `keyword`, `function`, `type`, `string`, `number`, `selection`, `search_match` and the rest of the syntax kinds (`namespace`, `class`, `struct`, `enum`, `interface`, `type_parameter`, `variable`, `parameter`, `property`, `enum_member`, `method`, `macro`, `event`, `modifier`, `operator`, `regexp`). Colors are `"#rrggbb"`. The tab line, status line, dividers and panels take their colors from `bg` and `fg`, each at the same distance between the two as in the default theme, so a light or warm theme gets bars that fit it. `set colorscheme` takes `dark`, `light` or a theme from the file; any other name is an error.
+
+**Language servers.** `lsp "name" "command arguments"` runs that server for the files of a language. The name works as in `lang`. An empty command (`lsp "python" "";`) turns the built-in server for that language off. Changing the entries restarts the running servers.
+
+**Key maps.** `map mode "keys" => "target";` with the mode `n` (normal), `i` (insert) or `v` (visual). Both sides are in vim notation (`<Esc>`, `<C-w>`, `<CR>`). Maps do not trigger other maps. A map cannot start the same way as another map in the same mode, because without a timeout there is no way to tell them apart, and the script says which two clash. In insert mode a map with several keys has to be plain characters; the first characters are typed and then taken back when the rest arrives, so `jk` leaves no trace. Normal and visual mode hold the first key until the next one shows whether it is a map, and pass the keys on when it is not.
+
+**Leader entries.** `leader "g d" "description" => target;` adds an entry to the which-key menu under `SPC`, with the keys as single characters separated by spaces (`SPC` for the space bar). The parent has to be a group: the standard ones are f, b, w, p, g, s, c, t and q, and `group "x" "name";` makes a new one (or renames an existing one). The target is `":cmd"` to run an Ex command, `":cmd "` with a trailing space to open the command line with that text, or keys in vim notation to feed as typed. An entry on a key that holds a group is an error.
+
+**Words that begin a statement.** `set`, `lang`, `theme`, `lsp`, `map`, `group` and `leader` are statements where a statement can start (the beginning of the file, or after `;`, `{` or `}`). Anywhere else they are ordinary names, so `let theme = 3;` and `#{ map: 1 }` still work.
+
+**The older form.** Scripts that fill in the `oxidy` object keep working, in the same file as the statements; where both say something, the statements win.
 
 ```rhai
 oxidy.opt.tab_size = 4;
-oxidy.opt.number = true;
-oxidy.opt.relative_numbers = false;
-oxidy.opt.natural_scroll = true;
-oxidy.opt.clipboard = false;
-oxidy.opt.expand_tab = true;
-oxidy.opt.autoindent = true;
-oxidy.opt.smart_indent = true;
-oxidy.opt.ignore_case = true;
-oxidy.opt.smart_case = true;
-oxidy.opt.wrap_scan = true;
-oxidy.opt.scroll_off = 4;
-
 oxidy.theme = "warm";
 oxidy.themes.warm = #{ Background: "#201008", Foreground: "#f0e0d0" };
-
-oxidy.lsps["zig"] = #{ extensions: ["zig"], command: "zls", args: [] };
+oxidy.lsps["zig"] = #{ extensions: ["zig"], command: "zls" };
 ```
 
-Every load starts from the defaults, so deleting a line puts that setting back. An option that the script leaves out keeps the editor's own default; `:set` changes stay until the script changes that option. Changing `oxidy.lsps` restarts the running servers. The theme sets the editor background, text and syntax colors. The tab line, status line, dividers and panels take their colors from the theme's `Background` and `Foreground`, each at the same distance between the two as in the default theme, so a light or warm theme gets bars that fit it. Function, Keyword, Number and SearchCurrent colors also set the accents in the file tree and status line. A color that is not `#rrggbb` is ignored and the default is used.
+The option names are the same as for `set`, with `number` and `relative_numbers` in place of `numbers`. A name it does not know, a theme that does not exist, or a color that is not `#rrggbb` is a warning in the echo line (the first one, and how many more), and the rest of the script still loads. A value of the wrong kind stops the load and names the setting. `oxidy.keymap` and `oxidy.statusbar` did nothing before and still do nothing; they are warnings now.
+
+Imported files (`import "sizes" as s;`) are read again on every reload, and editing one reloads the config. The watcher covers the config folder and its subfolders.
 
 ## Files and crashes
 
@@ -111,5 +150,6 @@ Not covered: extended attributes and ACLs are not copied when a save replaces a 
 ## Known gaps
 
 - The window and the terminal were only run on Linux (the window under a software GL driver in Xvfb). The macOS paths, including the `pbcopy` and `pbpaste` clipboard commands and the state directory under `~/Library/Application Support`, have not been run on a Mac.
+- The config has no per-project file. Key maps have no timeout, so two maps that start the same way are refused. The older `oxidy.*` form cannot set per-language options, maps or leader entries.
 - Snippet variable transforms (`${1/re/text/}`) are not applied; the placeholder is a plain mirror. `.` repeats a snippet as its default text. Placeholders are not tracked in Visual mode.
 - Tested against rust-analyzer, pyright, typescript-language-server and a scripted fake server. gopls, clangd and sourcekit-lsp are untested.

@@ -403,6 +403,15 @@ impl App {
             let args: Vec<String> = words.collect();
 
             let rest = line.trim_start()[name.len()..].to_string();
+            if name == "config" {
+                // the config file, made folder and all if it is not there yet
+                let path = self.plugins.config_path.clone();
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                self.open_file(path.to_string_lossy().to_string());
+                continue;
+            }
             if self.ide.handle(&name, &rest, &mut self.editor) {
                 continue;
             }
@@ -441,6 +450,12 @@ impl App {
         if reloaded {
             self.editor.core.set_message("config reloaded");
         }
+        // mistakes that did not stop the load: the first one, and how many more there are
+        if let Some(first) = self.plugins.warnings.first() {
+            let more = self.plugins.warnings.len() - 1;
+            let tail = if more == 0 { String::new() } else { format!(" (and {more} more)") };
+            self.editor.core.report_error(format!("config: {first}{tail}"));
+        }
         true
     }
 
@@ -448,10 +463,37 @@ impl App {
     /// config says something different from last time, so a `:set` stays until the config
     /// is changed on that option.
     fn apply_config(&mut self) {
-        if self.config.opt.apply(&mut self.applied, &mut self.editor.core.opts) {
-            // the gutter may have changed width
-            self.editor.core.refresh_layout();
+        // a `:set` on one buffer stays until the config changes that option; then the new value
+        // reaches the buffer too
+        let (new, old) = (&self.config.opt, &self.applied);
+        let (tab, tabs, ai, si) = (
+            new.tab_size != old.tab_size,
+            new.expand_tab != old.expand_tab,
+            new.autoindent != old.autoindent,
+            new.smart_indent != old.smart_indent,
+        );
+        self.config.opt.apply(&mut self.applied, &mut self.editor.core.opts);
+        if tab || tabs || ai || si {
+            self.editor.core.forget_local(|l| {
+                if tab {
+                    l.tab_width = None;
+                    l.shift_width = None;
+                }
+                if tabs {
+                    l.expand_tab = None;
+                }
+                if ai {
+                    l.autoindent = None;
+                }
+                if si {
+                    l.smart_indent = None;
+                }
+            });
         }
+        self.editor.core.set_lang_opts(self.config.langs.clone());
+        self.editor.core.set_bindings(&self.config.bindings);
+        // the gutter and the tab stops may have changed width
+        self.editor.core.refresh_layout();
         // running servers were started from the old commands
         if self.config.lsps != self.applied_lsps {
             self.applied_lsps = self.config.lsps.clone();

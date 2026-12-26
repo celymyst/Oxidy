@@ -82,7 +82,18 @@ while True:
              "additionalTextEdits": [{"range": rng(0, 0, 0, 9), "newText": ""}]},
         ]}})
     elif method == "textDocument/formatting":
-        send({"jsonrpc": "2.0", "id": mid, "result": [{"range": rng(0, 0, 0, 2), "newText": "FORMATTED"}]})
+        uri = m["params"]["textDocument"]["uri"]
+        opts = m["params"]["options"]
+        if "fails" in uri:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "formatter crashed"}})
+        elif "silent" in uri:
+            pass  # never answers
+        elif "opts" in uri:
+            # reports what it was asked for
+            text = "opts:%d:%s" % (opts["tabSize"], "spaces" if opts["insertSpaces"] else "tabs")
+            send({"jsonrpc": "2.0", "id": mid, "result": [{"range": rng(0, 0, 0, 2), "newText": text}]})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": [{"range": rng(0, 0, 0, 2), "newText": "FORMATTED"}]})
     elif method == "textDocument/rename":
         uri = m["params"]["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"documentChanges": [

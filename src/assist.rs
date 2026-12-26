@@ -39,7 +39,22 @@ pub struct Assist {
     actions: Vec<Action>,
     /// The file the actions in the list were asked for; a command goes to the server of that file.
     actions_for: Option<PathBuf>,
+    /// A write that waits for the server to format the file first.
+    saving: Option<SaveWait>,
+    /// How long a write waits for the formatter before it goes ahead unformatted.
+    format_wait: Duration,
 }
+
+/// A write held back until the server answers its format request.
+struct SaveWait {
+    path: PathBuf,
+    /// The text version the server was asked to format. Edits for another version do not fit.
+    version: u64,
+    since: Instant,
+}
+
+/// How long a write waits for the formatter by default.
+const FORMAT_WAIT: Duration = Duration::from_secs(3);
 
 fn kind_letter(kind: u8) -> char {
     match kind {
@@ -72,7 +87,34 @@ fn server_text(d: &oxidy_core::Document) -> String {
 
 impl Assist {
     pub fn new() -> Self {
-        Self::default()
+        Self { format_wait: FORMAT_WAIT, ..Self::default() }
+    }
+
+    /// A write waits for the server to format the file, and goes ahead when the server has
+    /// answered, failed, or taken too long.
+    fn begin_format_save(&mut self, ed: &mut Editor) {
+        let Some(doc) = ed.core.format_waiting_doc() else { return };
+        let root = ed.core.tree.root.clone();
+        let abs = ed.core.docs.get(doc).and_then(|d| d.path.clone()).map(|p| self.absolute(&root, &p));
+        let Some(abs) = abs.filter(|a| self.hub.is_open(a) && self.hub.can_format(a)) else {
+            ed.core.finish_format_save();
+            return;
+        };
+        // the server formats the text it has: send what was typed in the last moments first
+        if self.sent.get(&abs).is_some_and(|v| *v != ed.core.docs[doc].version) {
+            self.dirty.insert(abs.clone());
+        }
+        self.flush(ed);
+        self.saving = Some(SaveWait { path: abs.clone(), version: ed.core.docs[doc].version, since: Instant::now() });
+        self.hub.format(&abs, ed.core.tab_width_of(doc), ed.core.expand_tab_of(doc));
+    }
+
+    /// The write that waited goes ahead, and the message says why the file is not formatted.
+    fn finish_unformatted(&mut self, ed: &mut Editor, why: &str) {
+        self.saving = None;
+        ed.core.finish_format_save();
+        let note = ed.core.message().map(|m| m.text.clone()).unwrap_or_default();
+        ed.core.report_error(if note.is_empty() { format!("not formatted: {why}") } else { format!("{note}; not formatted: {why}") });
     }
 
     /// The absolute form of a document path, remembered after the first lookup.
@@ -171,6 +213,10 @@ impl Assist {
         for event in self.hub.poll() {
             changed = true;
             self.on_event(ed, event);
+        }
+        if self.saving.as_ref().is_some_and(|w| w.since.elapsed() >= self.format_wait) {
+            self.finish_unformatted(ed, "the language server did not answer");
+            changed = true;
         }
         changed
     }
@@ -288,6 +334,24 @@ impl Assist {
                 let items: Vec<MenuItem> = items.into_iter().take(400).map(|i| self.menu_item(ed, &path, doc, line, i)).collect();
                 ed.core.set_completion(doc, line, items);
             }
+            Event::Format { path, edits } if self.saving.as_ref().is_some_and(|w| w.path == path) => {
+                let wait = self.saving.take().expect("checked above");
+                let fresh = self.doc_for(ed, &path).is_some_and(|i| ed.core.docs[i].version == wait.version);
+                if fresh && !edits.is_empty() {
+                    self.apply(ed, vec![FileEdit { path, edits }]);
+                }
+                ed.core.finish_format_save();
+                if !fresh {
+                    // the edits are for the text the server saw, not for what is in the buffer now
+                    let note = ed.core.message().map(|m| m.text.clone()).unwrap_or_default();
+                    ed.core.report_error(format!("{note}; not formatted: the buffer changed meanwhile"));
+                }
+            }
+            Event::FormatFailed { path, reason } => {
+                if self.saving.as_ref().is_some_and(|w| w.path == path) {
+                    self.finish_unformatted(ed, &reason);
+                }
+            }
             Event::Format { path, edits } => {
                 if edits.is_empty() {
                     ed.core.set_message("format: nothing to change");
@@ -398,10 +462,15 @@ impl Assist {
     /// Runs one of the language Ex commands. False when `name` is not one.
     pub fn handle(&mut self, name: &str, rest: &str, ed: &mut Editor) -> bool {
         match name {
-            "hover" | "definition" | "complete" | "format" | "rename" | "action" | "actionrun" | "lsp" => {}
+            "hover" | "definition" | "complete" | "format" | "formatsave" | "rename" | "action" | "actionrun" | "lsp" => {}
             _ => return false,
         }
         let arg = rest.trim();
+
+        if name == "formatsave" {
+            self.begin_format_save(ed);
+            return true;
+        }
 
         if name == "actionrun" {
             let n: usize = arg.parse().unwrap_or(0);
@@ -425,6 +494,10 @@ impl Assist {
             return true;
         }
         if name == "lsp" {
+            // a write that waits for a server that is being replaced would wait for nothing
+            if matches!(arg, "stop" | "restart") && self.saving.take().is_some() {
+                ed.core.finish_format_save();
+            }
             let msg = match arg {
                 "stop" => {
                     self.hub.shutdown();
@@ -476,7 +549,7 @@ impl Assist {
                 self.completing = Some((doc, cursor.line));
                 self.hub.completion(&abs, at);
             }
-            "format" => self.hub.format(&abs, ed.core.opts.tab_width),
+            "format" => self.hub.format(&abs, ed.core.tab_width_of(doc), ed.core.expand_tab_of(doc)),
             "rename" => {
                 if arg.is_empty() {
                     ed.core.prompt_ex("rename ");
@@ -542,11 +615,15 @@ mod tests {
     }
 
     fn rig(name: &str) -> Option<Rig> {
+        rig_file(name, "a.zz")
+    }
+
+    fn rig_file(name: &str, file_name: &str) -> Option<Rig> {
         std::process::Command::new("python3").arg("--version").output().ok()?;
         let dir = std::env::temp_dir().join(format!("oxidy-assist-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
         let dir = std::fs::canonicalize(&dir).ok()?;
-        let file = dir.join("a.zz");
+        let file = dir.join(file_name);
         std::fs::write(&file, "fn x() {}\n").ok()?;
         let (tx, _rx) = channel();
         let mut ed = Editor::new(tx);
@@ -574,6 +651,124 @@ mod tests {
         fn command(&mut self, name: &str, rest: &str) {
             assert!(self.assist.handle(name, rest, &mut self.ed));
         }
+
+        /// Types an Ex line and passes what the engine hands to the host on, as the app does.
+        fn ex(&mut self, line: &str) {
+            self.ed.core.feed_keys(&format!(":{line}<CR>"));
+            for effect in self.ed.core.take_effects() {
+                if let oxidy_core::Effect::Ex(l) = effect {
+                    let (name, rest) = l.split_once(' ').unwrap_or((l.as_str(), ""));
+                    assert!(self.assist.handle(name, rest, &mut self.ed), "{l}");
+                }
+            }
+        }
+
+        fn on_disk(&self) -> String {
+            std::fs::read_to_string(&self.file).unwrap()
+        }
+
+        fn format_on_save(&mut self) {
+            let mut langs = oxidy_core::LangOpts::new();
+            langs.insert("zz".into(), oxidy_core::LocalOpts { format_on_save: Some(true), ..Default::default() });
+            self.ed.core.set_lang_opts(langs);
+        }
+    }
+
+    #[test]
+    fn a_write_formats_first_when_the_language_asks_for_it() {
+        let Some(mut r) = rig("fos") else { return };
+        r.format_on_save();
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("w");
+        assert!(r.ed.core.format_waiting(), "the write waits for the server");
+        assert_eq!(r.on_disk(), "fn x() {}\n", "nothing is written before the answer");
+        r.until("written", |e| !e.core.format_waiting());
+        assert_eq!(r.on_disk(), "FORMATTED x() {}\n");
+        assert_eq!(r.ed.core.text().to_string(), "FORMATTED x() {}");
+        assert!(!r.ed.core.docs[0].is_modified(), "the buffer matches the file");
+        r.ed.core.feed_keys("u");
+        assert_eq!(r.ed.core.text().to_string(), "fn x() {}", "formatting is one undo step");
+    }
+
+    #[test]
+    fn a_write_without_the_setting_is_not_held_back() {
+        let Some(mut r) = rig("nofos") else { return };
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("w");
+        assert!(!r.ed.core.format_waiting());
+        assert_eq!(r.on_disk(), "fn x() {}\n");
+    }
+
+    #[test]
+    fn wq_quits_after_the_formatted_write() {
+        let Some(mut r) = rig("fos-wq") else { return };
+        r.format_on_save();
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("wq");
+        assert!(!r.ed.core.docs.is_empty());
+        r.until("written", |e| !e.core.format_waiting());
+        assert_eq!(r.on_disk(), "FORMATTED x() {}\n");
+    }
+
+    #[test]
+    fn a_formatter_that_fails_does_not_stop_the_write() {
+        let Some(mut r) = rig_file("fos-fail", "fails.zz") else { return };
+        r.format_on_save();
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("w");
+        r.until("written", |e| !e.core.format_waiting());
+        assert_eq!(r.on_disk(), "fn x() {}\n");
+        let m = r.ed.core.message().unwrap().text.clone();
+        assert!(m.contains("written") && m.contains("not formatted: formatter crashed"), "{m}");
+    }
+
+    #[test]
+    fn a_formatter_that_never_answers_is_waited_for_only_a_while() {
+        let Some(mut r) = rig_file("fos-silent", "silent.zz") else { return };
+        r.format_on_save();
+        r.assist.format_wait = Duration::from_millis(300);
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("w");
+        assert!(r.ed.core.format_waiting());
+        r.until("written", |e| !e.core.format_waiting());
+        assert_eq!(r.on_disk(), "fn x() {}\n");
+        assert!(r.ed.core.message().unwrap().text.contains("did not answer"));
+    }
+
+    #[test]
+    fn text_typed_while_the_server_formats_is_written_as_typed() {
+        let Some(mut r) = rig("fos-typed") else { return };
+        r.format_on_save();
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("w");
+        r.ed.core.feed_keys("A!<Esc>");
+        r.until("written", |e| !e.core.format_waiting());
+        assert_eq!(r.on_disk(), "fn x() {}!\n", "edits for the old text are not applied to the new");
+        assert!(r.ed.core.message().unwrap().text.contains("buffer changed"));
+    }
+
+    #[test]
+    fn the_formatter_is_told_the_language_s_indent_settings() {
+        let Some(mut r) = rig_file("fmt-opts", "opts.zz") else { return };
+        let mut langs = oxidy_core::LangOpts::new();
+        langs.insert("zz".into(), oxidy_core::LocalOpts { tab_width: Some(3), expand_tab: Some(false), ..Default::default() });
+        r.ed.core.set_lang_opts(langs);
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("format");
+        r.until("formatted", |e| e.core.text().to_string().starts_with("opts:"));
+        assert!(r.ed.core.text().to_string().starts_with("opts:3:tabs"), "{}", r.ed.core.text());
+    }
+
+    #[test]
+    fn stopping_the_server_lets_a_waiting_write_go() {
+        let Some(mut r) = rig_file("fos-stop", "silent.zz") else { return };
+        r.format_on_save();
+        r.until("server ready", |e| e.core.diagnostic_counts().0 == 1);
+        r.ex("w");
+        assert!(r.ed.core.format_waiting());
+        r.command("lsp", "stop");
+        assert!(!r.ed.core.format_waiting());
+        assert_eq!(r.on_disk(), "fn x() {}\n");
     }
 
     #[test]

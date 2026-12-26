@@ -82,6 +82,11 @@ impl Default for Theme {
     }
 }
 
+/// True for what a theme accepts as a color: `#rrggbb`, with or without the hash.
+pub fn is_color(s: &str) -> bool {
+    parse_hex(s).is_some()
+}
+
 /// `#rrggbb` or `rrggbb`. Anything else is not a color: a short string, a name, characters
 /// that are not hex digits.
 fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
@@ -93,7 +98,93 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some((u8::from_str_radix(&h[0..2], 16).ok()?, u8::from_str_radix(&h[2..4], 16).ok()?, u8::from_str_radix(&h[4..6], 16).ok()?))
 }
 
+/// The names `set` takes inside a `theme` block.
+pub const KEYS: &[&str] = &[
+    "bg", "fg", "accent", "comment", "namespace", "type", "class", "struct", "enum", "interface",
+    "type_parameter", "variable", "parameter", "property", "enum_member", "function", "method", "macro",
+    "event", "keyword", "modifier", "operator", "string", "number", "regexp", "selection", "search_match",
+];
+
 impl Theme {
+    /// A built-in theme by name.
+    pub fn named(name: &str) -> Option<Theme> {
+        match name {
+            "dark" => Some(Theme::default()),
+            "light" => Some(Theme::light()),
+            _ => None,
+        }
+    }
+
+    /// The built-in light theme.
+    pub fn light() -> Theme {
+        let c = |s: &str| Some(s.to_string());
+        Theme {
+            Background: c("#fafafa"),
+            Foreground: c("#22262e"),
+            Comment: c("#8a93a0"),
+            Namespace: c("#5b6575"),
+            Type: c("#0e8a9a"),
+            Class: c("#0e8a9a"),
+            Struct: c("#0e8a9a"),
+            Enum: c("#0e8a9a"),
+            Interface: c("#0e8a9a"),
+            TypeParameter: c("#0e8a9a"),
+            Variable: c("#22262e"),
+            Parameter: c("#22262e"),
+            Property: c("#22262e"),
+            EnumMember: c("#22262e"),
+            Function: c("#2a6fd6"),
+            Method: c("#2a6fd6"),
+            Macro: c("#1f8f74"),
+            Event: c("#1f8f74"),
+            Keyword: c("#7a4fd0"),
+            Modifier: c("#7a4fd0"),
+            Operator: c("#5f6b7c"),
+            String: c("#3a8a2a"),
+            Number: c("#c25a12"),
+            Regexp: c("#c25a12"),
+            Selection: c("#cfd8f6"),
+            SearchMatch: c("#fbe8b0"),
+            SearchCurrent: c("#e0a030"),
+        }
+    }
+
+    /// Sets one color by the name a `theme` block uses. False when the name is not one of `KEYS`.
+    pub fn set(&mut self, key: &str, color: &str) -> bool {
+        let v = Some(color.trim().to_string());
+        match key {
+            "bg" => self.Background = v,
+            "fg" => self.Foreground = v,
+            "accent" => self.SearchCurrent = v,
+            "comment" => self.Comment = v,
+            "namespace" => self.Namespace = v,
+            "type" => self.Type = v,
+            "class" => self.Class = v,
+            "struct" => self.Struct = v,
+            "enum" => self.Enum = v,
+            "interface" => self.Interface = v,
+            "type_parameter" => self.TypeParameter = v,
+            "variable" => self.Variable = v,
+            "parameter" => self.Parameter = v,
+            "property" => self.Property = v,
+            "enum_member" => self.EnumMember = v,
+            "function" => self.Function = v,
+            "method" => self.Method = v,
+            "macro" => self.Macro = v,
+            "event" => self.Event = v,
+            "keyword" => self.Keyword = v,
+            "modifier" => self.Modifier = v,
+            "operator" => self.Operator = v,
+            "string" => self.String = v,
+            "number" => self.Number = v,
+            "regexp" => self.Regexp = v,
+            "selection" => self.Selection = v,
+            "search_match" => self.SearchMatch = v,
+            _ => return false,
+        }
+        true
+    }
+
     pub fn to_map(&self) -> HashMap<String, Color> {
         let mut map = HashMap::new();
 
@@ -252,6 +343,32 @@ mod tests {
         assert_eq!(t.background(), Color::Rgb { r: 0x0b, g: 0x0e, b: 0x12 });
         assert_eq!(t.foreground(), Color::Rgb { r: 0xd2, g: 0xd9, b: 0xe3 });
         assert!(!t.to_map().contains_key("background"));
+    }
+
+    #[test]
+    fn every_theme_key_sets_something() {
+        let mut t = Theme::default();
+        for k in KEYS {
+            assert!(t.set(k, "#010203"), "{k}");
+        }
+        assert!(!t.set("backgroud", "#010203"));
+        assert_eq!(t.Background.as_deref(), Some("#010203"));
+        assert_eq!(t.SearchCurrent.as_deref(), Some("#010203"), "accent is the current search match");
+    }
+
+    #[test]
+    fn the_light_theme_is_complete_and_light() {
+        let l = Theme::light();
+        let merged = l.merge(&Theme::default());
+        assert_eq!(format!("{:?}", l), format!("{:?}", merged), "no color is left to the dark default");
+        let (Color::Rgb { r, .. }, Color::Rgb { r: fr, .. }) = (l.background(), l.foreground()) else { panic!() };
+        assert!(r > fr, "background lighter than text");
+    }
+
+    #[test]
+    fn colors_are_checked_the_way_the_theme_reads_them() {
+        assert!(is_color("#a1b2c3") && is_color("a1b2c3") && is_color("#a1b2c3ff"));
+        assert!(!is_color("red") && !is_color("#abc") && !is_color(""));
     }
 
     #[test]

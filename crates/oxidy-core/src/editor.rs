@@ -214,6 +214,21 @@ pub struct Editor {
     pub(crate) qf_line: Option<usize>,
     /// Keys typed after the leader so far; `Some` while the leader is open.
     pub(crate) leader: Option<Vec<char>>,
+    /// The leader bindings: the standard ones and what the config changed.
+    pub(crate) leader_tree: crate::leader::Tree,
+    /// Key maps from the config.
+    pub(crate) maps: Vec<crate::bindings::KeyMap>,
+    /// Keys typed in Normal or Visual mode that start a map and wait for the rest.
+    pub(crate) map_held: Vec<KeyEvent>,
+    /// Characters typed in Insert mode that start a map. They are in the text already and are
+    /// taken out again when the map completes.
+    pub(crate) map_typed: Vec<KeyEvent>,
+    /// Above zero while the keys of a map run, so that they are not mapped again.
+    pub(crate) mapping: usize,
+    /// Options per language, from the config.
+    pub(crate) lang_opts: crate::bindings::LangOpts,
+    /// A write that waits for the host to format the buffer: buffer, quit afterwards, force.
+    pub(crate) fmt_wait: Option<(usize, bool, bool, Option<std::path::PathBuf>)>,
     pub(crate) ctrl_w: bool,
     pub(crate) bracket: Option<char>,
     pub(crate) comp: Option<CompCycle>,
@@ -311,6 +326,13 @@ impl Editor {
             qf_doc: None,
             qf_line: None,
             leader: None,
+            leader_tree: crate::leader::Tree::standard(),
+            maps: Vec::new(),
+            map_held: Vec::new(),
+            map_typed: Vec::new(),
+            mapping: 0,
+            lang_opts: Default::default(),
+            fmt_wait: None,
             ctrl_w: false,
             bracket: None,
             comp: None,
@@ -536,7 +558,7 @@ impl Editor {
     }
 
     pub(crate) fn ensure_visible(&mut self) {
-        let tab = self.opts.tab_width;
+        let tab = self.tab_width();
         let so = self.opts.scrolloff;
         let t = self.text();
         let count = t.line_count();
@@ -572,10 +594,14 @@ impl Editor {
         if self.popup.take().is_some() && ev.key == Key::Esc && self.mode == Mode::Normal {
             return;
         }
-        if self.playing == 0 {
+        if self.playing == 0 && self.mapping == 0 {
             if let Some((_, buf)) = &mut self.macro_rec {
                 buf.push(ev);
             }
+        }
+        if self.try_map(ev) {
+            self.after_key();
+            return;
         }
         if self.shell_key(ev) {
             self.after_key();
@@ -768,7 +794,7 @@ impl Editor {
     }
 
     pub(crate) fn indent_unit(&self) -> String {
-        if self.opts.expand_tab { " ".repeat(self.opts.shift_width) } else { "\t".to_string() }
+        if self.expand_tab() { " ".repeat(self.shift_width()) } else { "\t".to_string() }
     }
 
     fn insert_str(&mut self, s: &str) {
@@ -808,13 +834,13 @@ impl Editor {
             self.set_cur(cur + 1);
             return;
         }
-        if self.opts.smart_indent && matches!(c, '}' | ')' | ']') {
+        if self.smart_indent() && matches!(c, '}' | ')' | ']') {
             let t = self.text();
             let line = t.line_of(cur);
             let ls = t.line_start(line);
             let before = t.slice(ls, cur);
             if !before.is_empty() && before.chars().all(|c| c == ' ' || c == '\t') {
-                let remove = if before.ends_with('\t') { 1 } else { self.opts.shift_width.min(before.len()) };
+                let remove = if before.ends_with('\t') { 1 } else { self.shift_width().min(before.len()) };
                 self.edit(cur - remove, cur, "");
                 let c0 = cur - remove;
                 self.edit(c0, c0, &c.to_string());
@@ -834,18 +860,18 @@ impl Editor {
         let before_text = t.slice(ls, cur);
         // leaving a line that holds only auto-indent clears it
         let mut cur = cur;
-        if self.opts.autoindent && !before_text.is_empty() && before_text.chars().all(|c| c == ' ' || c == '\t') && cur == t.line_end(line) {
+        if self.autoindent() && !before_text.is_empty() && before_text.chars().all(|c| c == ' ' || c == '\t') && cur == t.line_end(line) {
             self.edit(ls, cur, "");
             cur = ls;
             self.set_cur(cur);
         }
         let t = self.text();
-        let indent = if self.opts.autoindent { t.indent_of(line) } else { String::new() };
+        let indent = if self.autoindent() { t.indent_of(line) } else { String::new() };
         let indent: String = indent.chars().take(cur - ls).collect();
         let prev = if cur > 0 { t.char_at(cur - 1) } else { None };
         let next = t.char_at(cur);
         let unit = self.indent_unit();
-        let (ins, off) = if self.opts.smart_indent && matches!(prev, Some('{') | Some('(') | Some('[')) {
+        let (ins, off) = if self.smart_indent() && matches!(prev, Some('{') | Some('(') | Some('[')) {
             let closer = matches!((prev, next), (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']')));
             let first = format!("\n{indent}{unit}");
             if closer {
@@ -913,10 +939,10 @@ impl Editor {
     }
 
     fn insert_tab(&mut self) {
-        if self.opts.expand_tab {
+        if self.expand_tab() {
             let p = self.cursor_pos();
-            let w = self.text().display_col(p.line, p.col, self.opts.tab_width);
-            let n = self.opts.tab_width - w % self.opts.tab_width;
+            let w = self.text().display_col(p.line, p.col, self.tab_width());
+            let n = self.tab_width() - w % self.tab_width();
             self.insert_str(&" ".repeat(n));
         } else {
             self.insert_str("\t");

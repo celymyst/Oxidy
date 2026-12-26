@@ -121,6 +121,8 @@ pub struct Document {
     /// Lowercase and special marks as char indexes. Every change to the text moves them, so a
     /// mark stays on the text it was set on.
     pub marks: std::collections::HashMap<char, usize>,
+    /// Options set on this buffer with `:set`. They win over the language and the global ones.
+    pub local: crate::bindings::LocalOpts,
     /// Recent replacements as (version after, start, end, new length), so that positions held
     /// elsewhere (extra cursors) can be moved along with later edits.
     shifts: std::collections::VecDeque<(u64, usize, usize, usize)>,
@@ -165,6 +167,7 @@ impl Document {
             hold: false,
             saved: 0,
             marks: std::collections::HashMap::new(),
+            local: Default::default(),
             shifts: std::collections::VecDeque::new(),
             shift_floor: 0,
             changes: Vec::new(),

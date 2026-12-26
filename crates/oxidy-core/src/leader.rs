@@ -3,8 +3,8 @@
 
 use crate::cmd::Op;
 
-pub enum Kind {
-    Group(&'static [Node]),
+enum DefKind {
+    Group(&'static [Def]),
     /// Runs an Ex line.
     Run(&'static str),
     /// Opens the command line with this text already typed.
@@ -13,21 +13,21 @@ pub enum Kind {
     Keys(&'static str),
 }
 
-pub struct Node {
-    pub key: char,
-    pub desc: &'static str,
-    pub kind: Kind,
+struct Def {
+    key: char,
+    desc: &'static str,
+    pub kind: DefKind,
 }
 
-const fn run(key: char, desc: &'static str, line: &'static str) -> Node {
-    Node { key, desc, kind: Kind::Run(line) }
+const fn run(key: char, desc: &'static str, line: &'static str) -> Def {
+    Def { key, desc, kind: DefKind::Run(line) }
 }
 
-const fn group(key: char, desc: &'static str, kids: &'static [Node]) -> Node {
-    Node { key, desc, kind: Kind::Group(kids) }
+const fn group(key: char, desc: &'static str, kids: &'static [Def]) -> Def {
+    Def { key, desc, kind: DefKind::Group(kids) }
 }
 
-static FILE: &[Node] = &[
+static FILE: &[Def] = &[
     run('f', "find file", "find"),
     run('s', "save", "w"),
     run('a', "save all", "wa"),
@@ -37,8 +37,8 @@ static FILE: &[Node] = &[
     run('d', "directory buffer", "oil"),
 ];
 
-static BUFFER: &[Node] = &[
-    Node { key: 'b', desc: "switch buffer", kind: Kind::Prefill("buffer ") },
+static BUFFER: &[Def] = &[
+    Def { key: 'b', desc: "switch buffer", kind: DefKind::Prefill("buffer ") },
     run('d', "close buffer", "bdelete"),
     run('n', "next buffer", "bnext"),
     run('p', "previous buffer", "bprevious"),
@@ -48,7 +48,7 @@ static BUFFER: &[Node] = &[
     run('r', "reload from disk", "e!"),
 ];
 
-static WINDOW: &[Node] = &[
+static WINDOW: &[Def] = &[
     run('s', "split below", "split"),
     run('v', "split right", "vsplit"),
     run('c', "close window", "close"),
@@ -60,37 +60,37 @@ static WINDOW: &[Node] = &[
     run('l', "focus right", "wincmd l"),
 ];
 
-static PROJECT: &[Node] = &[
+static PROJECT: &[Def] = &[
     run('f', "find file", "find"),
     run('t', "file tree", "tree"),
-    Node { key: 'g', desc: "grep project", kind: Kind::Prefill("grep ") },
+    Def { key: 'g', desc: "grep project", kind: DefKind::Prefill("grep ") },
     run('c', "compile", "compile"),
 ];
 
-static GIT: &[Node] = &[
+static GIT: &[Def] = &[
     run('s', "status", "gstatus"),
     run('d', "diff of this file", "gdiff"),
     run('b', "branch", "gbranch"),
 ];
 
-static SEARCH: &[Node] = &[
-    Node { key: 's', desc: "search in buffer", kind: Kind::Keys("/") },
-    Node { key: 'p', desc: "grep project", kind: Kind::Prefill("grep ") },
+static SEARCH: &[Def] = &[
+    Def { key: 's', desc: "search in buffer", kind: DefKind::Keys("/") },
+    Def { key: 'p', desc: "grep project", kind: DefKind::Prefill("grep ") },
     run('h', "clear highlight", "noh"),
 ];
 
-static CODE: &[Node] = &[
+static CODE: &[Def] = &[
     run('d', "diagnostics", "diag"),
     run('n', "next diagnostic", "dnext"),
     run('p', "previous diagnostic", "dprev"),
     run('a', "code action", "action"),
-    Node { key: 'r', desc: "rename symbol", kind: Kind::Prefill("rename ") },
+    Def { key: 'r', desc: "rename symbol", kind: DefKind::Prefill("rename ") },
     run('f', "format buffer", "format"),
     run('c', "compile", "compile"),
     run('h', "hover", "hover"),
 ];
 
-static TOGGLE: &[Node] = &[
+static TOGGLE: &[Def] = &[
     run('t', "file tree", "tree"),
     run('u', "undo tree", "undotree"),
     run('n', "line numbers", "set number!"),
@@ -98,14 +98,14 @@ static TOGGLE: &[Node] = &[
     run('h', "search highlight", "noh"),
 ];
 
-static QUIT: &[Node] = &[
+static QUIT: &[Def] = &[
     run('q', "quit", "q"),
     run('w', "save and quit", "wq"),
     run('a', "quit all", "qa"),
     run('!', "quit without saving", "qa!"),
 ];
 
-pub static ROOT: &[Node] = &[
+static STANDARD: &[Def] = &[
     run(' ', "find file", "find"),
     group('f', "+file", FILE),
     group('b', "+buffer", BUFFER),
@@ -116,21 +116,170 @@ pub static ROOT: &[Node] = &[
     group('c', "+code", CODE),
     group('t', "+toggle", TOGGLE),
     run('e', "file tree", "tree"),
-    Node { key: ':', desc: "run command", kind: Kind::Keys(":") },
-    Node { key: '/', desc: "grep project", kind: Kind::Prefill("grep ") },
+    Def { key: ':', desc: "run command", kind: DefKind::Keys(":") },
+    Def { key: '/', desc: "grep project", kind: DefKind::Prefill("grep ") },
     group('q', "+quit", QUIT),
 ];
 
-/// The node reached by following `path` from the root, if every key exists.
-pub fn walk(path: &[char]) -> Option<&'static [Node]> {
-    let mut level = ROOT;
-    for c in path {
-        match level.iter().find(|n| n.key == *c) {
-            Some(Node { kind: Kind::Group(kids), .. }) => level = kids,
-            _ => return None,
-        }
+
+/// What a leader entry does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Group(Vec<Node>),
+    /// Runs an Ex line.
+    Run(String),
+    /// Opens the command line with this text already typed.
+    Prefill(String),
+    /// Feeds these keys as if typed.
+    Keys(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub key: char,
+    pub desc: String,
+    pub kind: Kind,
+}
+
+fn own(defs: &[Def]) -> Vec<Node> {
+    defs.iter()
+        .map(|d| Node {
+            key: d.key,
+            desc: d.desc.to_string(),
+            kind: match &d.kind {
+                DefKind::Group(kids) => Kind::Group(own(kids)),
+                DefKind::Run(l) => Kind::Run(l.to_string()),
+                DefKind::Prefill(t) => Kind::Prefill(t.to_string()),
+                DefKind::Keys(k) => Kind::Keys(k.to_string()),
+            },
+        })
+        .collect()
+}
+
+/// What a leader target stands for. `:cmd` runs the command, `:cmd ` with a trailing space opens
+/// the command line with that text, and anything else is keys, as in `<C-w>v`.
+pub fn kind_of(target: &str) -> Result<Kind, String> {
+    if target.is_empty() {
+        return Err("the target is empty".to_string());
     }
-    Some(level)
+    if target == ":" {
+        return Ok(Kind::Keys(":".to_string()));
+    }
+    if let Some(line) = target.strip_prefix(':') {
+        return Ok(if line.ends_with(' ') { Kind::Prefill(line.to_string()) } else { Kind::Run(line.trim().to_string()) });
+    }
+    if crate::key::parse_keys(target).is_empty() {
+        return Err("the target has no keys".to_string());
+    }
+    Ok(Kind::Keys(target.to_string()))
+}
+
+/// The leader bindings: the standard ones, plus what the config added or replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tree {
+    pub root: Vec<Node>,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Tree::standard()
+    }
+}
+
+fn labels(keys: &[char]) -> String {
+    keys.iter().map(|c| key_label(*c)).collect::<Vec<_>>().join(" ")
+}
+
+impl Tree {
+    pub fn standard() -> Tree {
+        Tree { root: own(STANDARD) }
+    }
+
+    /// The entries reached by following `path` from the root, if every key is a group.
+    pub fn walk(&self, path: &[char]) -> Option<&[Node]> {
+        let mut level: &[Node] = &self.root;
+        for c in path {
+            match level.iter().find(|n| n.key == *c) {
+                Some(Node { kind: Kind::Group(kids), .. }) => level = kids,
+                _ => return None,
+            }
+        }
+        Some(level)
+    }
+
+    fn level_mut(&mut self, path: &[char]) -> Result<&mut Vec<Node>, String> {
+        let mut level = &mut self.root;
+        for (i, c) in path.iter().enumerate() {
+            let at = level.iter().position(|n| n.key == *c);
+            match at.map(|p| &mut level[p]) {
+                Some(Node { kind: Kind::Group(kids), .. }) => level = kids,
+                Some(_) => return Err(format!("`{}` is not a group", labels(&path[..=i]))),
+                None => {
+                    return Err(format!(
+                        "there is no group `{}`; add it first with group \"{}\" \"name\"",
+                        labels(&path[..=i]),
+                        labels(&path[..=i])
+                    ))
+                }
+            }
+        }
+        Ok(level)
+    }
+
+    /// Adds a group, or renames one that exists. A single entry on that key becomes the group.
+    pub fn group(&mut self, keys: &[char], desc: &str) -> Result<(), String> {
+        let (last, parent) = keys.split_last().ok_or("a group needs a key")?;
+        let level = self.level_mut(parent)?;
+        let desc = format!("+{}", desc.trim_start_matches('+'));
+        match level.iter_mut().find(|n| n.key == *last) {
+            Some(Node { kind: Kind::Group(_), desc: d, .. }) => *d = desc,
+            Some(n) => *n = Node { key: *last, desc, kind: Kind::Group(Vec::new()) },
+            None => level.push(Node { key: *last, desc, kind: Kind::Group(Vec::new()) }),
+        }
+        Ok(())
+    }
+
+    /// Adds an entry, or replaces the one on that key. A group is not replaced.
+    pub fn bind(&mut self, keys: &[char], desc: &str, target: &str) -> Result<(), String> {
+        let (last, parent) = keys.split_last().ok_or("an entry needs a key")?;
+        let kind = kind_of(target)?;
+        let level = self.level_mut(parent)?;
+        match level.iter_mut().find(|n| n.key == *last) {
+            Some(Node { kind: Kind::Group(kids), .. }) => {
+                return Err(format!("`{}` is a group of {} entries; pick another key", labels(keys), kids.len()))
+            }
+            Some(n) => *n = Node { key: *last, desc: desc.to_string(), kind },
+            None => level.push(Node { key: *last, desc: desc.to_string(), kind }),
+        }
+        Ok(())
+    }
+
+    pub fn view(&self, path: &[char]) -> Option<WhichKey> {
+        let level = self.walk(path)?;
+        let mut title = String::from("SPC");
+        for c in path {
+            title.push(' ');
+            title.push_str(&key_label(*c));
+        }
+        let subtitle = if path.is_empty() {
+            "leader".to_string()
+        } else {
+            // the group's own description, without the plus
+            let parent = self.walk(&path[..path.len() - 1])?;
+            let last = *path.last()?;
+            parent.iter().find(|n| n.key == last).map(|n| n.desc.trim_start_matches('+').to_string())?
+        };
+        let items = level
+            .iter()
+            .map(|n| WkItem { key: key_label(n.key), desc: n.desc.clone(), group: matches!(n.kind, Kind::Group(_)) })
+            .collect();
+        Some(WhichKey { title, subtitle, items })
+    }
+}
+
+/// The which-key view of the standard bindings.
+pub fn leader_view(path: &[char]) -> Option<WhichKey> {
+    Tree::standard().view(path)
 }
 
 pub fn key_label(c: char) -> String {
@@ -153,32 +302,6 @@ pub struct WhichKey {
     pub title: String,
     pub subtitle: String,
     pub items: Vec<WkItem>,
-}
-
-pub fn leader_view(path: &[char]) -> Option<WhichKey> {
-    let level = walk(path)?;
-    let mut title = String::from("SPC");
-    for c in path {
-        title.push(' ');
-        title.push_str(&key_label(*c));
-    }
-    let subtitle = if path.is_empty() {
-        "leader".to_string()
-    } else {
-        // the group's own description, without the plus
-        let parent = walk(&path[..path.len() - 1])?;
-        let last = *path.last()?;
-        parent.iter().find(|n| n.key == last).map(|n| n.desc.trim_start_matches('+').to_string())?
-    };
-    let items = level
-        .iter()
-        .map(|n| WkItem {
-            key: key_label(n.key),
-            desc: n.desc.to_string(),
-            group: matches!(n.kind, Kind::Group(_)),
-        })
-        .collect();
-    Some(WhichKey { title, subtitle, items })
 }
 
 /// The popup shown while an operator waits for its motion.
@@ -295,7 +418,7 @@ mod tests {
                 }
             }
         }
-        check(ROOT);
+        check(&Tree::standard().root);
     }
 
     #[test]

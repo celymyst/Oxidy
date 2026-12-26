@@ -51,6 +51,8 @@ enum Step {
     Paste(String),
     /// A completion menu with one snippet, accepted at once when Insert mode allows it.
     Snippet(String),
+    /// The host finishes formatting for a write that waits for it.
+    Finish,
 }
 
 const NORMAL: &[&str] = &[
@@ -66,6 +68,7 @@ const NORMAL: &[&str] = &[
     " ", "é", "日", "😀", "\t", "ab", "cd", "foo", "(", ")", "{", "}", "[", "]", "\"", "'", "<", ">", "/", "?", ":", ";", "!", "@", "#", "$", "%", "^",
     "&", "*", "-", "_", "+", "=", "|", "\\", "~", "`",
     "<S-Tab>", "<Tab>", "<S-Tab><S-Tab>", "<A-n>", "<C-Down>", "<C-Up>", "<A-n>cwX<Esc>", "<C-n>yiw", "<C-n>yiwp", "d/a<CR>", "d?e<CR>", "c/o<CR>x<Esc>", "y/a<CR>", ".", "2d/e<CR>",
+    "jk", "gx", "Q", " xd", "jjk", "gj", "Qjk", "ijk", "ajk<Esc>", "vx", "vjx", "Vx", "<C-v>jx",
     "\"+yy", "\"+yiw", "\"+p", "\"*P", "\"+dd", "yis", "dis", "das", "cis", "cit", "vit", "vat", "d2it", "d2as", "'a", "`a", "ma",
 ];
 
@@ -173,6 +176,7 @@ fn gen_steps(rng: &mut Rng, root: &Path, files: &[(PathBuf, Vec<u8>)], with_exte
             91 => Step::Paste(rng.pick(PASTES).to_string()),
             92 => Step::Snippet(rng.pick(SNIPPETS).to_string()),
             93..=94 => Step::Flush,
+            95 => Step::Finish,
             _ if with_external => {
                 let (p, _) = rng.pick(files);
                 let body: Vec<u8> = match rng.below(4) {
@@ -205,6 +209,7 @@ fn run(e: &mut Editor, step: &Step) {
             e.journal_tick();
         }
         Step::Flush => e.journal_flush(),
+        Step::Finish => e.finish_format_save(),
         Step::Paste(t) => e.paste_text(t),
         Step::Snippet(src) => {
             if e.mode() == Mode::Normal {
@@ -240,6 +245,7 @@ fn describe(steps: &[Step], upto: usize) -> String {
             Step::External(p, b) => format!("external {} {:?}", p.file_name().unwrap().to_string_lossy(), String::from_utf8_lossy(b)),
             Step::Tick => "tick".into(),
             Step::Flush => "flush".into(),
+            Step::Finish => "finish format".into(),
             Step::Paste(t) => format!("paste {t:?}"),
             Step::Snippet(t) => format!("snippet {t:?}"),
         })
@@ -326,6 +332,20 @@ fn run_sequence(base: &Path, steps: &[Step], with_external: bool) -> Option<Stri
     e.set_project_root(root.clone());
     e.set_area(24, 80);
     e.enable_journal(&state).unwrap();
+    // what a config adds: maps, a leader entry, per-language settings, and a server that formats
+    let mut b = Bindings::default();
+    b.add_map(MapMode::Insert, "jk", "<Esc>").unwrap();
+    b.add_map(MapMode::Normal, "gx", "ddp").unwrap();
+    b.add_map(MapMode::Normal, "Q", "@a").unwrap();
+    b.add_map(MapMode::Visual, "x", "d").unwrap();
+    b.add_group(&['x'], "extra").unwrap();
+    b.add_leader(&['x', 'd'], "delete line", ":d").unwrap();
+    e.set_bindings(&b);
+    let mut langs = LangOpts::new();
+    langs.insert("rs".into(), LocalOpts { tab_width: Some(3), shift_width: Some(3), expand_tab: Some(false), format_on_save: Some(true), ..Default::default() });
+    langs.insert("txt".into(), LocalOpts { tab_width: Some(8), expand_tab: Some(true), ..Default::default() });
+    e.set_lang_opts(langs);
+    e.set_assist(true);
 
     let mut at = 0usize;
     let ran = catch_unwind(AssertUnwindSafe(|| {

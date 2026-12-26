@@ -514,7 +514,7 @@ impl Editor {
                 self.regs.delete(reg, r.clone());
                 self.clip_push(reg, &r);
                 let t = self.text();
-                let indent = if self.opts.autoindent { t.indent_of(first) } else { String::new() };
+                let indent = if self.autoindent() { t.indent_of(first) } else { String::new() };
                 let (a, b) = (t.line_start(first), t.line_end(last));
                 self.edit(a, b, &indent);
                 self.set_cur(a + indent.chars().count());
@@ -545,8 +545,8 @@ impl Editor {
             let unit = self.indent_unit();
             self.edit(ls, ls, &unit.repeat(amount));
         } else {
-            let target = self.opts.shift_width * amount;
-            let tw = self.opts.tab_width;
+            let target = self.shift_width() * amount;
+            let tw = self.tab_width();
             let (mut width, mut n) = (0, 0);
             for c in t.chars_at(ls).take(len) {
                 if width >= target {
@@ -784,8 +784,8 @@ impl Editor {
                 }
             }
             InsertAt::Below | InsertAt::Above => {
-                let mut indent = if self.opts.autoindent { t.indent_of(line) } else { String::new() };
-                if at == InsertAt::Below && self.opts.smart_indent {
+                let mut indent = if self.autoindent() { t.indent_of(line) } else { String::new() };
+                if at == InsertAt::Below && self.smart_indent() {
                     let text = t.line_string(line);
                     if text.trim_end().ends_with(['{', '(', '[']) {
                         indent.push_str(&self.indent_unit());
@@ -849,7 +849,7 @@ impl Editor {
             return;
         }
         if c == '\n' {
-            let indent = if self.opts.autoindent { t.indent_of(p.line) } else { String::new() };
+            let indent = if self.autoindent() { t.indent_of(p.line) } else { String::new() };
             self.edit(cur, cur + n, &format!("\n{indent}"));
             self.set_cur(cur + 1 + indent.chars().count());
         } else {

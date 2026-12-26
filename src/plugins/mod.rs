@@ -1,6 +1,7 @@
 pub mod config;
-pub mod options;
-pub mod theme;
-pub mod plugin_manager;
-pub mod statusbar;
+pub mod dsl;
+pub mod langs;
 pub mod lsp;
+pub mod options;
+pub mod plugin_manager;
+pub mod theme;

@@ -362,6 +362,46 @@ impl Editor {
             self.apply_oil(bang);
             return;
         }
+        // a language server serves this file and the language asks for formatting before a write:
+        // the host formats, then calls `finish_format_save`
+        if args.is_empty()
+            && self.assist
+            && self.fmt_wait.is_none()
+            && self.format_on_save_of(di)
+            && matches!(self.docs[di].kind, crate::doc::DocKind::File)
+            && self.docs[di].path.is_some()
+            && !self.docs[di].readonly
+        {
+            self.fmt_wait = Some((di, quit, bang, self.docs[di].path.clone()));
+            self.effects.push_back(Effect::Ex("formatsave".to_string()));
+            self.set_message("formatting before the write...");
+            return;
+        }
+        self.write_doc(di, args, quit, bang);
+    }
+
+    /// True while a write waits for the host to format the buffer.
+    pub fn format_waiting(&self) -> bool {
+        self.fmt_wait.is_some()
+    }
+
+    /// The buffer whose write waits for the host to format it.
+    pub fn format_waiting_doc(&self) -> Option<usize> {
+        self.fmt_wait.as_ref().map(|w| w.0)
+    }
+
+    /// The host is done formatting, or gave up: the write that waited goes ahead. It writes the
+    /// buffer it was asked for, even if the window shows another one by now. When that buffer is
+    /// gone, nothing is written.
+    pub fn finish_format_save(&mut self) {
+        let Some((di, quit, bang, path)) = self.fmt_wait.take() else { return };
+        // buffers can be closed while the host formats; a different buffer in that place is not written
+        if di < self.docs.len() && self.docs[di].path == path {
+            self.write_doc(di, "", quit, bang);
+        }
+    }
+
+    fn write_doc(&mut self, di: usize, args: &str, quit: bool, bang: bool) {
         if !matches!(self.docs[di].kind, crate::doc::DocKind::File) && self.docs[di].path.is_none() && args.is_empty() {
             self.error("E382: Cannot write, buffer is not a file");
             return;
@@ -488,15 +528,33 @@ impl Editor {
                 }
                 _ => {}
             }
+            // these four also stick to the buffer, so a language's setting does not win over them
+            let di = self.w().doc;
+            let (eff_et, eff_ai) = (self.expand_tab(), self.autoindent());
             let o = &mut self.opts;
+            let l = &mut self.docs[di].local;
             match (name, num) {
-                ("tabstop" | "ts", Some(n)) => o.tab_width = n.max(1),
-                ("shiftwidth" | "sw", Some(n)) => o.shift_width = n.max(1),
+                ("tabstop" | "ts", Some(n)) => {
+                    o.tab_width = n.max(1);
+                    l.tab_width = Some(n.max(1));
+                }
+                ("shiftwidth" | "sw", Some(n)) => {
+                    o.shift_width = n.max(1);
+                    l.shift_width = Some(n.max(1));
+                }
                 ("scrolloff" | "so", Some(n)) => o.scrolloff = n,
-                ("expandtab" | "et", None) => o.expand_tab = flip(o.expand_tab),
+                ("expandtab" | "et", None) => {
+                    let v = flip(eff_et);
+                    o.expand_tab = v;
+                    l.expand_tab = Some(v);
+                }
                 ("ignorecase" | "ic", None) => o.ignorecase = flip(o.ignorecase),
                 ("smartcase" | "scs", None) => o.smartcase = flip(o.smartcase),
-                ("autoindent" | "ai", None) => o.autoindent = flip(o.autoindent),
+                ("autoindent" | "ai", None) => {
+                    let v = flip(eff_ai);
+                    o.autoindent = v;
+                    l.autoindent = Some(v);
+                }
                 ("wrapscan" | "ws", None) => o.wrapscan = flip(o.wrapscan),
                 ("number" | "nu", None) => o.number = flip(o.number),
                 ("relativenumber" | "rnu", None) => o.relative_number = flip(o.relative_number),
