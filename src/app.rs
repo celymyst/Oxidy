@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -12,6 +13,7 @@ use crate::core::editor::Editor;
 use crate::core::commands::registry::{self as command, CommandManager};
 use crate::plugins::plugin_manager::PluginManager;
 use crate::plugins::script::{self, HookKind};
+use crate::plugins::worker::{Done, Target};
 use crate::assist::Assist;
 use crate::ide::Ide;
 use crate::ui::mode::mode_info;
@@ -79,7 +81,35 @@ pub struct App {
     last_mode: &'static str,
     /// Set once the first config has been applied and the `start` hooks queued.
     started: bool,
+    /// Commands and hooks waiting for the script thread, which runs one at a time.
+    script_queue: VecDeque<QueuedCall>,
+    /// The call the script thread is busy with, from when it was sent.
+    script_running: Option<RunningCall>,
+    /// How many calls led to the ones asked for now; keys typed reset it.
+    chain_depth: u32,
 }
+
+/// A command or hook that has not been sent to the script thread yet.
+struct QueuedCall {
+    what: String,
+    target: Target,
+    arg: String,
+    depth: u32,
+}
+
+struct RunningCall {
+    what: String,
+    since: Instant,
+    /// True once the echo line said it is still running.
+    announced: bool,
+}
+
+/// How many commands and hooks may wait for the script thread.
+const MAX_QUEUED: usize = 32;
+/// How many calls in a row may each have been caused by the one before.
+const MAX_CHAIN: u32 = 16;
+/// How long a script runs before the echo line says so.
+const ANNOUNCE_AFTER: Duration = Duration::from_millis(300);
 
 /// How many rounds of commands and hooks run after one key before the editor assumes scripts
 /// keep triggering each other.
@@ -180,6 +210,9 @@ impl App {
             hook_queue: Vec::new(),
             last_mode: "normal",
             started: false,
+            script_queue: VecDeque::new(),
+            script_running: None,
+            chain_depth: 0,
         }
     }
 
@@ -443,6 +476,7 @@ impl App {
             }
         };
 
+        self.chain_depth = 0;
         self.handle_input(input);
         true
     }
@@ -463,10 +497,7 @@ impl App {
                 self.run_ex_request(&line);
             }
             for (kind, arg) in std::mem::take(&mut self.hook_queue) {
-                let funcs: Vec<rhai::FnPtr> = self.plugins.scripts.hooks_of(kind).map(|h| h.func.clone()).collect();
-                for f in funcs {
-                    self.run_script(&format!("hook {}", hook_name(kind)), &f, &arg);
-                }
+                self.queue_call(format!("hook {}", hook_name(kind)), Target::Hooks(kind), arg);
             }
         }
         self.editor.pending_open.clear();
@@ -497,8 +528,12 @@ impl App {
         let args: Vec<String> = words.collect();
 
         let rest = line.trim_start()[name.len()..].to_string();
-        if let Some(func) = self.plugins.scripts.command(&name).map(|c| c.func.clone()) {
-            self.run_script(&name, &func, rest.trim());
+        if self.plugins.scripts.has_command(&name) {
+            self.queue_call(name.clone(), Target::Command(name), rest.trim().to_string());
+            return;
+        }
+        if name == "script-stop" {
+            self.stop_scripts();
             return;
         }
         if name == "config" {
@@ -524,13 +559,103 @@ impl App {
         }
     }
 
-    /// Runs a command or hook from the config. Its text changes are one undo step; an error
-    /// goes to the echo line with the name of what failed.
-    fn run_script(&mut self, what: &str, func: &rhai::FnPtr, arg: &str) {
-        let result = self.plugins.call_script(func, &mut self.editor.core, arg);
+    /// Asks for a command or the hooks of an event to run. They run on the script thread, one at
+    /// a time, so a slow one only holds up the ones behind it, never the editor.
+    fn queue_call(&mut self, what: String, target: Target, arg: String) {
+        let depth = self.chain_depth;
+        if depth > MAX_CHAIN {
+            self.script_queue.clear();
+            self.editor.core.report_error("scripts kept calling each other; the rest was dropped");
+            return;
+        }
+        // only the latest mode matters to a hook that has not started yet
+        if target == Target::Hooks(HookKind::Mode) {
+            if let Some(q) = self.script_queue.iter_mut().find(|q| q.target == target) {
+                q.arg = arg;
+                return;
+            }
+        }
+        if self.script_queue.len() >= MAX_QUEUED {
+            self.editor.core.report_error(format!("{what}: too many scripts are waiting; this one was dropped"));
+            return;
+        }
+        self.script_queue.push_back(QueuedCall { what, target, arg, depth });
+        self.pump_scripts();
+    }
+
+    /// Sends the next waiting call to the script thread when it is idle. The call works on the
+    /// buffer as it is now.
+    fn pump_scripts(&mut self) {
+        while !self.plugins.call_in_flight() {
+            let Some(q) = self.script_queue.pop_front() else { return };
+            let snap = self.editor.core.script_snapshot();
+            let what = q.what.clone();
+            match self.plugins.call(q.what, q.target, q.arg, snap, q.depth) {
+                Ok(()) => self.script_running = Some(RunningCall { what, since: Instant::now(), announced: false }),
+                Err(e) => self.editor.core.report_error(format!("{what}: {e}")),
+            }
+        }
+    }
+
+    /// `:script-stop`: ends the call that runs and drops the ones that wait.
+    fn stop_scripts(&mut self) {
+        let waiting = self.script_queue.len();
+        self.script_queue.clear();
+        if self.plugins.call_in_flight() {
+            self.plugins.stop_calls();
+            self.editor.core.set_message("stopping the script");
+        } else if waiting > 0 {
+            self.editor.core.set_message(format!("dropped {waiting} waiting script{}", if waiting == 1 { "" } else { "s" }));
+        } else {
+            self.editor.core.set_message("no script is running");
+        }
+    }
+
+    /// Does what finished calls changed, as one undo step each, and starts the next waiting
+    /// call. True when something was done.
+    fn poll_scripts(&mut self) -> bool {
+        let mut any = false;
+        while let Some(done) = self.plugins.take_done() {
+            any = true;
+            self.replay(done);
+        }
+        if let Some(r) = self.script_running.as_mut() {
+            if !r.announced && r.since.elapsed() >= ANNOUNCE_AFTER {
+                r.announced = true;
+                let text = format!("{} is still running; :script-stop ends it", r.what);
+                self.editor.core.set_message(text);
+                any = true;
+            }
+        }
+        self.pump_scripts();
+        any
+    }
+
+    fn replay(&mut self, done: Done) {
+        let Done { what, snap, ops, errors, depth } = done;
+        let announced = self.script_running.take().is_some_and(|r| r.announced);
+        let applied = catch_unwind(AssertUnwindSafe(|| self.editor.core.apply_script_ops(&snap, &ops)));
+        let result = match applied {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.editor.core.reset_after_panic()));
+                Err("its changes could not be applied".to_string())
+            }
+        };
         self.editor.sync();
+        // what the changes cause (a mode change, a file opened) is one step further from a key
+        self.chain_depth = depth + 1;
+
+        let mut problems = errors;
         if let Err(e) = result {
-            self.editor.core.report_error(format!("{what}: {e}"));
+            problems.push(e);
+        }
+        if let Some(first) = problems.first() {
+            let more = problems.len() - 1;
+            let tail = if more == 0 { String::new() } else { format!(" (and {more} more)") };
+            self.editor.core.report_error(format!("{what}: {first}{tail}"));
+        } else if announced && !ops.iter().any(|o| matches!(o, oxidy_core::ScriptOp::Message(_) | oxidy_core::ScriptOp::Error(_))) {
+            self.editor.core.set_message(format!("{what} finished"));
         }
     }
 
@@ -548,8 +673,9 @@ impl App {
         if let Some(error) = self.plugins.last_error.take() {
             self.editor.core.report_error(format!("config: {error}"));
         }
+        let ran = self.poll_scripts();
         if self.plugins.generation == self.config_generation {
-            return false;
+            return ran;
         }
         self.config_generation = self.plugins.generation;
         self.config = self.plugins.config.clone();

@@ -6,3 +6,4 @@ pub mod options;
 pub mod plugin_manager;
 pub mod theme;
 pub mod script;
+pub mod worker;

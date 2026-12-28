@@ -1,65 +1,64 @@
+//! What the rest of the editor sees of the config and the scripts. The engine and the functions
+//! live on the script thread (`worker.rs`); this holds plain data and a channel to it, so asking
+//! for a call, or for the config to be read again, never waits.
+
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
-        mpsc::{self, Receiver},
-        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Arc,
     },
     thread,
 };
 use std::io::Result;
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use rhai::{
-    module_resolvers::FileModuleResolver,
-    serde::{from_dynamic, to_dynamic},
-    Dynamic, Engine, Scope,
-};
+use oxidy_core::ScriptSnapshot;
 
 use std::time::{Duration, Instant};
 
-use crate::plugins::config::{Config, Legacy};
-use crate::plugins::dsl::{self, Collected};
-use crate::plugins::options::Options;
-use crate::plugins::script::{ScriptHost, Scripts};
-use crate::plugins::theme::Theme;
+use crate::plugins::config::Config;
+use crate::plugins::dsl;
+use crate::plugins::script::{HookKind, ScriptsInfo};
+use crate::plugins::worker::{self, Call, Done, Reply, Request, Target};
 
 /// How long the file has to stay quiet before it is read again. Editors write a file in
 /// several steps, and a read in the middle sees half of it.
 const RELOAD_PAUSE: Duration = Duration::from_millis(150);
 
+/// How long startup waits for the config. A config that takes longer is applied when it is ready.
+const STARTUP_WAIT: Duration = Duration::from_millis(250);
+
 pub struct PluginManager {
-    pub engine: Engine,
     pub config: Config,
     pub config_path: PathBuf,
-    pub ast: rhai::AST,
 
     pub rx: Option<Receiver<Event>>,
     /// Goes up each time `config` is replaced.
     pub generation: u64,
     /// Why the last load failed. The app takes it to show it once.
     pub last_error: Option<String>,
-    /// Why the script did not compile when the manager was made. `load_config` reports it,
-    /// because evaluating the empty script that stands in for it would clear `last_error`.
-    startup_error: Option<String>,
     /// Things in the script that are probably mistakes but do not stop it from loading. They
     /// belong to the config that is running now.
     pub warnings: Vec<String>,
-    /// The commands and hooks of the running config. They belong to `ast`.
-    pub scripts: Scripts,
-    host: ScriptHost,
-    /// What the statements (`set`, `lang`, `theme` and so on) collect while a script runs.
-    collected: Arc<Mutex<Collected>>,
+    /// The names of the commands and the kinds of hooks of the running config.
+    pub scripts: ScriptsInfo,
+    requests: Sender<Request>,
+    replies: Receiver<Reply>,
+    /// Calls that are over, oldest first.
+    done: VecDeque<Done>,
+    /// Loads asked for and not answered yet.
+    loading: usize,
+    /// Calls asked for and not answered yet.
+    calling: usize,
     /// When the config file last changed, while a reload waits for it to settle.
     pending: Option<Instant>,
-}
-
-/// A module resolver with an empty cache, looking next to the config file.
-fn resolver(config_path: &std::path::Path) -> FileModuleResolver {
-    let mut resolver = FileModuleResolver::new();
-    if let Some(dir) = config_path.parent() {
-        resolver.set_base_path(dir);
-    }
-    resolver
+    /// Goes up to tell the running call to stop.
+    cancel: Arc<AtomicU64>,
+    /// False once the script thread is gone.
+    alive: bool,
 }
 
 /// Rhai writes a position at the end of a message, `(line 4, position 9)`. The echo line reads
@@ -87,46 +86,93 @@ impl PluginManager {
     }
 
     /// A manager for the config script at `config_path`. Scripts it imports are looked up
-    /// next to it.
+    /// next to it. The script thread starts now; the config is read when `load_config` asks.
     pub fn with_path(config_path: PathBuf) -> Self {
-        let mut engine = Engine::new();
-        engine.set_module_resolver(resolver(&config_path));
-        let collected = Arc::new(Mutex::new(Collected::default()));
-        dsl::register(&mut engine, collected.clone());
-        let host = ScriptHost::new();
-        host.prepare(&mut engine);
-
-        let source = std::fs::read_to_string(&config_path).unwrap_or_default();
-        let mut last_error = None;
-        let ast = match engine.compile(&source) {
-            Ok(ast) => ast,
-            Err(e) => {
-                last_error = Some(tidy(&e.to_string()));
-                engine.compile("").unwrap()
-            }
-        };
-
+        let (requests, request_rx) = mpsc::channel();
+        let (reply_tx, replies) = mpsc::channel();
+        let cancel = Arc::new(AtomicU64::new(0));
+        let (path, flag) = (config_path.clone(), cancel.clone());
+        // scripts may recurse as deep as the engine allows, which asks for more than the default stack
+        let started = thread::Builder::new()
+            .name("oxidy-scripts".to_string())
+            .stack_size(32 << 20)
+            .spawn(move || worker::run(path, request_rx, reply_tx, flag));
         Self {
-            engine,
-            ast,
             config: Config::default(),
             config_path,
             rx: None,
             generation: 0,
-            last_error: last_error.clone(),
-            startup_error: last_error,
+            last_error: started.as_ref().err().map(|e| format!("could not start the script thread: {e}")),
             warnings: Vec::new(),
-            scripts: Scripts::default(),
-            host,
-            collected,
+            scripts: ScriptsInfo::default(),
+            requests,
+            replies,
+            done: VecDeque::new(),
+            loading: 0,
+            calling: 0,
             pending: None,
+            cancel,
+            alive: started.is_ok(),
         }
     }
 
-    /// Runs a command or hook of the running config on `core`, as one undo step. An error comes
-    /// back as text for the echo line; the editor is in order afterwards either way.
-    pub fn call_script(&self, func: &rhai::FnPtr, core: &mut oxidy_core::Editor, arg: &str) -> std::result::Result<Dynamic, String> {
-        self.host.call(&self.engine, &self.ast, func, core, arg)
+    /// Asks for the first load of the config and waits a moment for it. When it takes longer,
+    /// `poll_reload` brings it in later and the editor starts with the defaults meanwhile.
+    pub fn load_config(&mut self) {
+        self.send_load(true);
+        self.settle(STARTUP_WAIT);
+    }
+
+    /// Asks the script thread to read and run the config file again. The running config stays
+    /// when the file does not compile or fails; the reason goes to `last_error`.
+    pub fn reload_config(&mut self) {
+        self.send_load(false);
+    }
+
+    fn send_load(&mut self, startup: bool) {
+        if self.requests.send(Request::Load { startup }).is_ok() {
+            self.loading += 1;
+        } else {
+            self.lost();
+        }
+    }
+
+    fn lost(&mut self) {
+        self.alive = false;
+        self.loading = 0;
+        self.calling = 0;
+        self.last_error = Some("the script thread stopped, so scripts and config reloads are off until Oxidy restarts".to_string());
+    }
+
+    /// True while a command or hook is running or waiting its turn on the script thread.
+    pub fn call_in_flight(&self) -> bool {
+        self.calling > 0
+    }
+
+    /// Asks for a command or the hooks of an event to run on a copy of `snap`'s buffer. The answer
+    /// comes through `take_done`.
+    pub fn call(&mut self, what: String, target: Target, arg: String, snap: ScriptSnapshot, depth: u32) -> std::result::Result<(), String> {
+        if !self.alive {
+            return Err("the script thread is gone".to_string());
+        }
+        let call = Call { what, target, arg, snap, depth, epoch: self.cancel.load(Ordering::SeqCst) };
+        if self.requests.send(Request::Call(call)).is_err() {
+            self.lost();
+            return Err("the script thread is gone".to_string());
+        }
+        self.calling += 1;
+        Ok(())
+    }
+
+    /// Tells the running call to stop. What it did up to then is still handed back.
+    pub fn stop_calls(&self) {
+        self.cancel.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The oldest call that is over, if any.
+    pub fn take_done(&mut self) -> Option<Done> {
+        self.drain();
+        self.done.pop_front()
     }
 
     /// Spawns a background thread that watches the config folder, imports included.
@@ -165,8 +211,8 @@ impl PluginManager {
         Ok(())
     }
 
-    /// Takes in file events and reads the config again once the file has been quiet for a
-    /// moment. True when the config was replaced.
+    /// Takes in file events, asks for a reload once the file has been quiet for a moment, and
+    /// takes in what the script thread has answered. True when a reload replaced the config.
     pub fn poll_reload(&mut self) -> bool {
         if let Some(rx) = &self.rx {
             while let Ok(event) = rx.try_recv() {
@@ -177,194 +223,95 @@ impl PluginManager {
                 }
             }
         }
-        match self.pending {
-            Some(at) if at.elapsed() >= RELOAD_PAUSE => {
+        if let Some(at) = self.pending {
+            // one read at a time; a change that came meanwhile is read when this one is over
+            if at.elapsed() >= RELOAD_PAUSE && self.loading == 0 && self.alive {
                 self.pending = None;
-                self.reload_config()
+                self.reload_config();
             }
-            _ => false,
         }
+        self.drain()
     }
 
-    /// Reads and evaluates the script again. The running config stays as it was when the
-    /// script does not compile or fails; the reason goes to `last_error`.
-    /// True when the config was replaced.
-    pub fn reload_config(&mut self) -> bool {
-        let source = match std::fs::read_to_string(&self.config_path) {
-            Ok(s) => s,
-            // saved by rename, or removed: a later event brings the new file
-            Err(_) => return false,
-        };
-        let ast = match self.engine.compile(&source) {
-            Ok(ast) => ast,
-            Err(e) => {
-                self.last_error = Some(tidy(&e.to_string()));
-                return false;
+    /// Takes in what the script thread has answered. True when a reload replaced the config.
+    fn drain(&mut self) -> bool {
+        let mut replaced = false;
+        while let Ok(reply) = self.replies.try_recv() {
+            replaced |= self.take(reply);
+        }
+        replaced
+    }
+
+    /// Waits until the loads that were asked for are answered, or `limit` has passed. Calls that
+    /// finish meanwhile wait in `take_done`. True when nothing is left to wait for.
+    pub fn settle(&mut self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        self.drain();
+        while self.loading > 0 && self.alive {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.replies.recv_timeout(left) {
+                Ok(reply) => {
+                    self.take(reply);
+                }
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.lost();
+                    return false;
+                }
             }
-        };
-        self.install(ast)
-    }
-
-    /// Evaluates the script that was read when the manager was made.
-    pub fn load_config(&mut self) {
-        let ast = self.ast.clone();
-        self.install(ast);
-        if let Some(e) = self.startup_error.take() {
-            self.last_error = Some(e);
         }
+        self.loading == 0
     }
 
-    fn install(&mut self, ast: rhai::AST) -> bool {
-        match self.evaluate(&ast) {
-            Ok((conf, warnings, scripts)) => {
-                self.ast = ast;
-                self.config = conf;
-                self.scripts = scripts;
+    fn take(&mut self, reply: Reply) -> bool {
+        match reply {
+            Reply::Loaded { startup, config, warnings, scripts, error } => {
+                self.loading = self.loading.saturating_sub(1);
+                self.config = *config;
                 self.warnings = warnings;
+                self.scripts = scripts;
                 self.generation += 1;
-                self.last_error = None;
-                true
+                self.last_error = error;
+                !startup
             }
-            Err(e) => {
+            Reply::Failed(e) => {
+                self.loading = self.loading.saturating_sub(1);
                 self.last_error = Some(e);
+                false
+            }
+            Reply::Unchanged => {
+                self.loading = self.loading.saturating_sub(1);
+                false
+            }
+            Reply::Done(d) => {
+                self.calling = self.calling.saturating_sub(1);
+                self.done.push_back(*d);
                 false
             }
         }
     }
 
-    fn evaluate(&mut self, ast: &rhai::AST) -> std::result::Result<(Config, Vec<String>, Scripts), String> {
-        let base = Config::default();
-        // imported files are read again, not taken from the last run
-        self.engine.set_module_resolver(resolver(&self.config_path));
-        *self.collected.lock().unwrap() = Collected::default();
-
-        let mut scope = Scope::new();
-        let mut oxidy = to_dynamic(Legacy::default()).map_err(|e| e.to_string())?.cast::<rhai::Map>();
-        // sections the old form had and that do nothing now: present, so a script that touches them still runs
-        for gone in ["keymap", "statusbar"] {
-            oxidy.insert(gone.into(), Dynamic::from_map(rhai::Map::new()));
-        }
-        scope.set_value("oxidy", Dynamic::from_map(oxidy));
-
-        // a config that loops forever fails to load instead of freezing the editor
-        self.host.limit(Some(Duration::from_secs(3)));
-        let ran = self.engine.eval_ast_with_scope::<()>(&mut scope, ast);
-        self.host.limit(None);
-        let mut state = std::mem::take(&mut *self.collected.lock().unwrap());
-        ran.map_err(|e| tidy(&e.to_string()))?;
-        let value = scope.get_value::<Dynamic>("oxidy").unwrap_or(Dynamic::UNIT);
-        let legacy = read_legacy(&value, &mut state.warnings)?;
-
-        // the older form is the base; the statements win where both say something
-        let scripts = Scripts { commands: std::mem::take(&mut state.commands), hooks: std::mem::take(&mut state.hooks) };
-        let mut warnings = std::mem::take(&mut state.warnings);
-        let mut themes = legacy.themes.clone();
-        for (name, t) in &state.themes {
-            themes.insert(name.clone(), t.clone());
-        }
-        let mut lsps = legacy.lsps.clone();
-        for (name, l) in &state.lsps {
-            lsps.insert(name.clone(), l.clone());
-        }
-        let theme = state.colorscheme.as_ref().map(|(n, _)| n.clone()).or(legacy.theme.clone());
-
-        if let Some(name) = &theme {
-            let known = |n: &str| Theme::named(n).is_some() || themes.contains_key(n);
-            if !known(name) {
-                let mut names: Vec<String> = vec!["dark".into(), "light".into()];
-                names.extend(themes.keys().cloned());
-                let near = dsl::nearest(name, names.iter().map(|n| n.as_str()))
-                    .map(|n| format!(", did you mean `{n}`?"))
-                    .unwrap_or_default();
-                let list = names.join(", ");
-                match &state.colorscheme {
-                    Some((_, pos)) => {
-                        let line = pos.line().map(|l| format!("line {l}: ")).unwrap_or_default();
-                        return Err(format!("{line}there is no theme `{name}`{near} (known: {list})"));
-                    }
-                    None => warnings.push(format!("oxidy.theme: there is no theme `{name}`{near}, so the dark theme is used")),
-                }
-            }
-        }
-
-        let conf = Config {
-            opt: state.opt.merge(&legacy.opt),
-            theme,
-            themes,
-            lsps,
-            langs: state.langs,
-            bindings: state.bindings,
-        };
-        Ok((conf.merge(&base), warnings, scripts))
+    /// Whether any hook of this kind exists, without a trip to the script thread.
+    pub fn has_hook(&self, kind: HookKind) -> bool {
+        self.scripts.has_hook(kind)
     }
 }
 
-/// Reads the `oxidy` object back after the script ran. A key it does not know, or a setting of
-/// the wrong kind, is named; the first is a warning, the second stops the load.
-fn read_legacy(value: &Dynamic, warnings: &mut Vec<String>) -> std::result::Result<Legacy, String> {
-    let Some(map) = value.read_lock::<rhai::Map>().map(|m| m.clone()) else {
-        return Err("`oxidy` was replaced by something that is not an object".to_string());
-    };
-    let known = |d: Dynamic| -> Vec<String> {
-        d.try_cast::<rhai::Map>().map(|m| m.keys().map(|k| k.to_string()).collect()).unwrap_or_default()
-    };
-    let top = ["opt", "theme", "themes", "lsps"];
-    for (key, v) in &map {
-        let key = key.as_str();
-        if top.contains(&key) {
-            continue;
-        }
-        let untouched = v.read_lock::<rhai::Map>().is_some_and(|m| m.is_empty());
-        let why = match key {
-            "keymap" if untouched => continue,
-            "statusbar" if untouched => continue,
-            "keymap" => "does nothing now; use `map`, `leader` and `group`".to_string(),
-            "statusbar" => "does nothing; the status line is not configurable".to_string(),
-            _ => format!("is not a setting{}", near(key, &top)),
-        };
-        warnings.push(format!("oxidy.{key} {why}"));
+#[cfg(test)]
+impl PluginManager {
+    /// Asks for a reload and waits for the answer. True when it replaced the config.
+    pub fn reload_now(&mut self) -> bool {
+        let before = self.generation;
+        self.reload_config();
+        assert!(self.settle(Duration::from_secs(10)), "the reload was not answered");
+        self.generation != before
     }
-
-    if let Some(opt) = map.get("opt").and_then(|o| o.read_lock::<rhai::Map>().map(|m| m.clone())) {
-        let names = known(to_dynamic(Options::default()).map_err(|e| e.to_string())?);
-        for (key, v) in &opt {
-            let key = key.as_str();
-            if !names.iter().any(|n| n == key) {
-                let pool: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-                warnings.push(format!("oxidy.opt.{key} is not an editor setting{}", near(key, &pool)));
-                continue;
-            }
-            let mut one = rhai::Map::new();
-            one.insert(key.into(), v.clone());
-            if let Err(e) = from_dynamic::<Options>(&Dynamic::from_map(one)) {
-                return Err(format!("oxidy.opt.{key} has the wrong kind of value: {}", tidy(&e.to_string())));
-            }
-        }
-    }
-
-    if let Some(themes) = map.get("themes").and_then(|o| o.read_lock::<rhai::Map>().map(|m| m.clone())) {
-        let names = known(to_dynamic(Theme::default()).map_err(|e| e.to_string())?);
-        for (theme, colors) in &themes {
-            let Some(colors) = colors.read_lock::<rhai::Map>().map(|m| m.clone()) else { continue };
-            for (key, v) in &colors {
-                let key = key.as_str();
-                if !names.iter().any(|n| n == key) {
-                    let pool: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-                    warnings.push(format!("oxidy.themes.{theme}.{key} is not a color in a theme{}", near(key, &pool)));
-                } else if !v.clone().into_string().is_ok_and(|c| crate::plugins::theme::is_color(&c)) {
-                    warnings.push(format!("oxidy.themes.{theme}.{key} is not a color; write it as \"#rrggbb\""));
-                }
-            }
-        }
-    }
-
-    from_dynamic(value).map_err(|e| format!("the oxidy settings are not valid: {}", tidy(&e.to_string())))
 }
 
-fn near(name: &str, pool: &[&str]) -> String {
-    match dsl::nearest(name, pool.iter().copied()) {
-        Some(n) => format!(", did you mean `{n}`?"),
-        None => String::new(),
+impl Drop for PluginManager {
+    fn drop(&mut self) {
+        // a script that is still running ends, and with the channel closed the thread follows
+        self.stop_calls();
     }
 }
 
@@ -384,6 +331,7 @@ mod tests {
         std::fs::write(dir.join("config.rhai"), script).unwrap();
         let mut m = PluginManager::with_path(dir.join("config.rhai"));
         m.load_config();
+        assert!(m.settle(Duration::from_secs(10)), "the config did not load");
         m
     }
 
@@ -419,7 +367,7 @@ mod tests {
     fn reload_replaces_the_config() {
         let mut m = manager("replace", "oxidy.opt.tab_size = 4;");
         write(&m, "oxidy.opt.tab_size = 8;");
-        assert!(m.reload_config());
+        assert!(m.reload_now());
         assert_eq!(m.config.opt.tab_size, Some(8));
         assert_eq!(m.generation, 2);
     }
@@ -428,7 +376,7 @@ mod tests {
     fn a_deleted_line_stops_applying() {
         let mut m = manager("revert", "oxidy.opt.tab_size = 8;\noxidy.opt.relative_numbers = false;");
         write(&m, "");
-        assert!(m.reload_config());
+        assert!(m.reload_now());
         assert_eq!(m.config.opt.tab_size, Some(2), "back to the default");
         assert_eq!(m.config.opt.relative_numbers, None);
     }
@@ -437,7 +385,7 @@ mod tests {
     fn a_script_that_does_not_compile_keeps_the_running_config() {
         let mut m = manager("syntax", "oxidy.opt.tab_size = 4;");
         write(&m, "oxidy.opt.tab_size = ;");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         assert_eq!(m.config.opt.tab_size, Some(4));
         assert_eq!(m.generation, 1);
         assert!(m.last_error.is_some());
@@ -447,7 +395,7 @@ mod tests {
     fn a_script_that_fails_while_running_keeps_the_running_config() {
         let mut m = manager("runtime", "oxidy.opt.tab_size = 4;");
         write(&m, "oxidy.opt.tab_size = 8;\nlet x = missing_name + 1;");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         assert_eq!(m.config.opt.tab_size, Some(4), "no half of the new script");
         assert!(m.last_error.as_deref().unwrap_or("").contains("missing_name"));
     }
@@ -456,7 +404,7 @@ mod tests {
     fn a_wrong_kind_of_value_is_reported() {
         let mut m = manager("kind", "");
         write(&m, "oxidy.opt.tab_size = \"wide\";");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         assert!(m.last_error.is_some());
         assert_eq!(m.config.opt.tab_size, Some(2));
     }
@@ -465,10 +413,10 @@ mod tests {
     fn a_good_script_clears_the_error() {
         let mut m = manager("recover", "");
         write(&m, "oxidy.opt.tab_size = ;");
-        m.reload_config();
+        m.reload_now();
         assert!(m.last_error.is_some());
         write(&m, "oxidy.opt.tab_size = 3;");
-        assert!(m.reload_config());
+        assert!(m.reload_now());
         assert!(m.last_error.is_none());
     }
 
@@ -476,7 +424,7 @@ mod tests {
     fn a_missing_file_leaves_the_config_alone() {
         let mut m = manager("missing", "oxidy.opt.tab_size = 4;");
         std::fs::remove_file(&m.config_path).unwrap();
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         assert_eq!(m.config.opt.tab_size, Some(4));
         assert!(m.last_error.is_none());
     }
@@ -529,7 +477,7 @@ leader "g d" "git diff" => ":gdiff";
     fn a_mistake_in_a_statement_names_the_line_and_keeps_the_running_config() {
         let mut m = manager("typo", "set tab_size = 4;");
         write(&m, "set tab_size = 6;\n\nset scrol_off = 4;");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         let e = m.last_error.clone().unwrap();
         assert!(e.starts_with("line 3: "), "{e}");
         assert!(e.contains("did you mean `scroll_off`?"), "{e}");
@@ -541,7 +489,7 @@ leader "g d" "git diff" => ":gdiff";
     fn an_unknown_colorscheme_is_an_error_where_it_was_asked_for() {
         let mut m = manager("scheme", "");
         write(&m, "theme \"dusk\" from \"dark\" { }\nset colorscheme = \"dsk\";");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         let e = m.last_error.clone().unwrap();
         assert!(e.starts_with("line 2: ") && e.contains("no theme `dsk`") && e.contains("did you mean `dusk`?"), "{e}");
     }
@@ -575,7 +523,7 @@ leader "g d" "git diff" => ":gdiff";
     fn the_old_form_names_the_option_with_the_wrong_kind_of_value() {
         let mut m = manager("legacy-kind", "");
         write(&m, "oxidy.opt.tab_size = \"wide\";");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         let e = m.last_error.clone().unwrap();
         assert!(e.contains("oxidy.opt.tab_size has the wrong kind of value"), "{e}");
     }
@@ -585,7 +533,7 @@ leader "g d" "git diff" => ":gdiff";
         let mut m = manager("warn-clear", "oxidy.opt.tab_sze = 4;");
         assert_eq!(m.warnings.len(), 1);
         write(&m, "set tab_size = 4;");
-        assert!(m.reload_config());
+        assert!(m.reload_now());
         assert!(m.warnings.is_empty());
     }
 
@@ -594,10 +542,10 @@ leader "g d" "git diff" => ":gdiff";
         let mut m = manager("import", "import \"sizes\" as s;\nset tab_size = s::TAB;");
         let sizes = m.config_path.parent().unwrap().join("sizes.rhai");
         std::fs::write(&sizes, "export const TAB = 3;").unwrap();
-        assert!(m.reload_config(), "{:?}", m.last_error);
+        assert!(m.reload_now(), "{:?}", m.last_error);
         assert_eq!(m.config.opt.tab_size, Some(3));
         std::fs::write(&sizes, "export const TAB = 6;").unwrap();
-        assert!(m.reload_config());
+        assert!(m.reload_now());
         assert_eq!(m.config.opt.tab_size, Some(6), "the module cache is not kept");
     }
 
@@ -605,7 +553,7 @@ leader "g d" "git diff" => ":gdiff";
     fn a_failing_import_is_reported_with_its_line() {
         let mut m = manager("import-bad", "");
         write(&m, "set tab_size = 4;\nimport \"missing\" as x;");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         let e = m.last_error.clone().unwrap();
         assert!(e.contains("line 2") && e.contains("missing"), "{e}");
     }
@@ -614,7 +562,7 @@ leader "g d" "git diff" => ":gdiff";
     fn a_syntax_error_reads_with_the_line_first() {
         let mut m = manager("syntax-line", "");
         write(&m, "set tab_size = 4;\nset = 5;");
-        assert!(!m.reload_config());
+        assert!(!m.reload_now());
         let e = m.last_error.clone().unwrap();
         assert!(e.starts_with("line 2: "), "{e}");
     }

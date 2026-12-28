@@ -47,6 +47,7 @@ pub use layout::{Dir, Pane, Rect, Sep, SplitDir};
 pub use bindings::{Bindings, KeyMap, LangOpts, LocalOpts, MapMode, ViewMap, VIEW_KINDS};
 pub use leader::{WhichKey, WkItem};
 pub use registry::{CmdInfo, CmdSource};
+pub use hostapi::{ScriptOp, ScriptSnapshot};
 pub use shell::{BufInfo, Echo, EchoKind, Geometry, PaneStatus};
 pub use tree::{FileTree, TreeRow};
 pub use editor::{CmdlineKind, CursorStyle, Editor, Effect, Message, Mode, Options, Window};

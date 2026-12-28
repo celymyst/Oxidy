@@ -3,10 +3,66 @@
 //!
 //! Lines and columns here start at 0, as everywhere in the core. A column counts characters.
 
-use crate::doc::{DocKind, OutKind};
-use crate::editor::{Editor, Mode};
+use crate::doc::{DocKind, Document, OutKind};
+use crate::editor::{Editor, Mode, Options};
 use crate::key::parse_keys;
-use crate::text::Pos;
+use crate::text::{Pos, Text};
+
+/// What a script on another thread gets to see: the text of the current buffer as it was when
+/// the script started, and a few facts about it. Taking one costs a clone of the rope, which
+/// shares its memory, so the editor does not wait for it.
+#[derive(Clone)]
+pub struct ScriptSnapshot {
+    /// The buffer, and the version of its text. They tell whether the buffer is still the same
+    /// when the script's changes come back.
+    pub doc_id: u64,
+    pub version: u64,
+    pub text: Text,
+    pub cursor: Pos,
+    pub mode: String,
+    pub selection: String,
+    pub path: String,
+    pub name: String,
+    pub root: String,
+    pub kind: String,
+    pub label: String,
+    pub modified: bool,
+    pub readonly: bool,
+    pub opts: Options,
+    pub local: crate::bindings::LocalOpts,
+}
+
+/// One thing a script did that the editor has to do for real. A script works on a copy of the
+/// buffer; this is the list of what it did, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScriptOp {
+    Insert(String),
+    SetLine(usize, String),
+    InsertLine(usize, String),
+    DeleteLines(usize, usize),
+    Replace(Pos, Pos, String),
+    MoveTo(Pos),
+    Keys(String),
+    Ex(String),
+    Message(String),
+    Error(String),
+    Open(String),
+    View(String, String),
+    ViewKey(String, String, String),
+}
+
+impl ScriptOp {
+    /// True when the result depends on what the buffer holds. Those are dropped when the buffer
+    /// changed while the script ran; messages and views do not depend on it.
+    fn depends_on_text(&self) -> bool {
+        !matches!(self, ScriptOp::Message(_) | ScriptOp::Error(_) | ScriptOp::Open(_) | ScriptOp::View(..) | ScriptOp::ViewKey(..))
+    }
+
+    /// True when the result depends on where the cursor is.
+    fn depends_on_cursor(&self) -> bool {
+        matches!(self, ScriptOp::Insert(_) | ScriptOp::Keys(_) | ScriptOp::Ex(_))
+    }
+}
 
 impl Editor {
     // ----- reading -----
@@ -26,7 +82,6 @@ impl Editor {
         }
     }
 
-    /// The text of line `line`, or `None` past the end.
     /// What kind of buffer this is: `file`, or the name of the view (`locations`, `git_status`,
     /// `branches`, `actions`, `recover`, `commands`, `plain`, `undotree`, `oil`).
     pub fn buffer_kind(&self) -> &'static str {
@@ -49,6 +104,7 @@ impl Editor {
         self.doc().label.clone().unwrap_or_default()
     }
 
+    /// The text of line `line`, or `None` past the end.
     pub fn line_text(&self, line: usize) -> Option<String> {
         (line < self.text().line_count()).then(|| self.text().line_string(line))
     }
@@ -90,6 +146,112 @@ impl Editor {
             }
         }
         rows.join("\n")
+    }
+
+    // ----- scripts on another thread -----
+
+    /// A copy of what a script needs to see of the current buffer.
+    pub fn script_snapshot(&self) -> ScriptSnapshot {
+        let d = self.doc();
+        ScriptSnapshot {
+            doc_id: d.id,
+            version: d.version,
+            text: d.text.clone(),
+            cursor: self.cursor_pos(),
+            mode: self.mode_name().to_string(),
+            selection: self.selected_text(),
+            path: d.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            name: d.name(),
+            root: self.tree.root.to_string_lossy().to_string(),
+            kind: self.buffer_kind().to_string(),
+            label: self.buffer_label(),
+            modified: d.is_modified(),
+            readonly: d.readonly,
+            opts: self.opts.clone(),
+            local: self.local_opts_of(self.w().doc),
+        }
+    }
+
+    /// An editor that holds only the text of `snap`. A script works on it as if it were the real
+    /// one. It has no file, so nothing it does can write to disk.
+    pub fn from_script_snapshot(snap: &ScriptSnapshot) -> Editor {
+        let mut d = Document::new();
+        d.text = snap.text.clone();
+        d.readonly = snap.readonly;
+        d.local = snap.local;
+        let mut e = Editor::with_doc(d);
+        e.opts = snap.opts.clone();
+        e.set_cursor_pos(snap.cursor);
+        match snap.mode.as_str() {
+            "insert" => e.feed_keys("i"),
+            "replace" => e.feed_keys("R"),
+            _ => {}
+        }
+        e
+    }
+
+    /// Does what a script did, in order, as one undo step. The script saw the buffer as it was
+    /// when it started: when the text is not the same any more, what the script did to the text
+    /// is dropped, and the error says so. Messages and views still go through. Returns the
+    /// first error.
+    pub fn apply_script_ops(&mut self, snap: &ScriptSnapshot, ops: &[ScriptOp]) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let same = self.doc().id == snap.doc_id && self.doc().version == snap.version;
+        let mut dropped = false;
+        let mut first_error: Option<String> = None;
+        // the cursor goes back where the script saw it, when the script works from there
+        if same && ops.iter().any(|o| o.depends_on_cursor()) && self.cursor_pos() != snap.cursor {
+            let _ = self.move_to(snap.cursor);
+        }
+        self.begin_group();
+        for op in ops {
+            if !same && op.depends_on_text() {
+                dropped = true;
+                continue;
+            }
+            let r = match op {
+                ScriptOp::Insert(t) => self.insert_text(t),
+                ScriptOp::SetLine(n, t) => self.set_line(*n, t),
+                ScriptOp::InsertLine(n, t) => self.insert_lines(*n, &[t.clone()]),
+                ScriptOp::DeleteLines(a, b) => self.delete_lines(*a, *b),
+                ScriptOp::Replace(a, b, t) => self.replace_range(*a, *b, t),
+                ScriptOp::MoveTo(p) => self.move_to(*p),
+                ScriptOp::Keys(k) => {
+                    self.feed_keys(k);
+                    Ok(())
+                }
+                ScriptOp::Ex(l) => {
+                    self.ex(l);
+                    Ok(())
+                }
+                ScriptOp::Message(t) => {
+                    self.set_message(t.clone());
+                    Ok(())
+                }
+                ScriptOp::Error(t) => {
+                    self.report_error(t.clone());
+                    Ok(())
+                }
+                ScriptOp::Open(p) => {
+                    self.host_open(p);
+                    Ok(())
+                }
+                ScriptOp::View(l, t) => self.show_text_view(l, t),
+                ScriptOp::ViewKey(l, k, line) => self.bind_view_key(l, k, line),
+            };
+            if let Err(e) = r {
+                first_error = Some(e);
+                break;
+            }
+        }
+        self.end_all_groups();
+        match (first_error, dropped) {
+            (Some(e), _) => Err(e),
+            (None, true) => Err("the buffer changed while the script ran, so its changes to the text were dropped".to_string()),
+            (None, false) => Ok(()),
+        }
     }
 
     // ----- changing text -----
@@ -548,5 +710,98 @@ mod tests {
         assert!(e.bind_view_key("*nothing*", "x", "q").is_err());
         assert!(e.show_text_view("todo", "").is_err());
         assert!(e.show_text_view("*scratch*", "").is_err());
+    }
+
+    // ----- replaying what a script did on a copy -----
+
+    fn ops_of(e: &Editor, run: impl FnOnce(&mut Editor)) -> (ScriptSnapshot, Vec<ScriptOp>) {
+        let snap = e.script_snapshot();
+        let mut mirror = Editor::from_script_snapshot(&snap);
+        run(&mut mirror);
+        (snap, Vec::new())
+    }
+
+    #[test]
+    fn the_copy_has_the_text_the_cursor_and_the_mode() {
+        let mut e = ed("one\ntwo\nthree");
+        e.feed_keys("jllli");
+        let snap = e.script_snapshot();
+        let m = Editor::from_script_snapshot(&snap);
+        assert_eq!(all(&m), "one\ntwo\nthree");
+        assert_eq!(m.cursor_pos(), e.cursor_pos());
+        assert_eq!(m.mode_name(), "insert");
+        assert!(m.doc().path.is_none(), "the copy has no file to write to");
+    }
+
+    #[test]
+    fn the_copy_does_not_touch_the_real_buffer() {
+        let e = ed("keep");
+        let (snap, _) = ops_of(&e, |m| {
+            m.set_line(0, "changed").unwrap();
+        });
+        assert_eq!(all(&e), "keep");
+        assert_eq!(snap.version, e.doc().version);
+    }
+
+    #[test]
+    fn ops_apply_in_order_as_one_undo_step() {
+        let mut e = ed("x\ny\nz");
+        let snap = e.script_snapshot();
+        let ops = vec![
+            ScriptOp::SetLine(0, "a".into()),
+            ScriptOp::InsertLine(1, "b".into()),
+            ScriptOp::Replace(Pos::new(0, 0), Pos::new(0, 1), "z".into()),
+            ScriptOp::DeleteLines(2, 2),
+        ];
+        e.apply_script_ops(&snap, &ops).unwrap();
+        assert_eq!(all(&e), "z\nb\nz");
+        e.feed_keys("u");
+        assert_eq!(all(&e), "x\ny\nz", "one u undoes all of it");
+    }
+
+    #[test]
+    fn a_changed_buffer_drops_the_text_changes_and_keeps_the_messages() {
+        let mut e = ed("start");
+        let snap = e.script_snapshot();
+        e.feed_keys("Aextra<Esc>");
+        let ops = vec![ScriptOp::SetLine(0, "from the script".into()), ScriptOp::Message("done".into())];
+        let err = e.apply_script_ops(&snap, &ops).unwrap_err();
+        assert!(err.contains("buffer changed while the script ran"), "{err}");
+        assert_eq!(all(&e), "startextra", "the typed text is not overwritten");
+        assert_eq!(e.message().map(|m| m.text.as_str()), Some("done"));
+    }
+
+    #[test]
+    fn keys_run_from_the_cursor_the_script_saw() {
+        let mut e = ed("abc\ndef");
+        e.feed_keys("l");
+        let snap = e.script_snapshot();
+        // the cursor moved, the text did not
+        e.feed_keys("j");
+        e.apply_script_ops(&snap, &[ScriptOp::Insert("X".into())]).unwrap();
+        assert_eq!(all(&e), "abXc\ndef", "inserted after the character the script saw the cursor on");
+    }
+
+    #[test]
+    fn an_empty_list_does_nothing_even_when_the_buffer_changed() {
+        let mut e = ed("a");
+        let snap = e.script_snapshot();
+        e.feed_keys("ix<Esc>");
+        assert!(e.apply_script_ops(&snap, &[]).is_ok());
+        assert_eq!(all(&e), "xa");
+    }
+
+    #[test]
+    fn replaying_ten_thousand_changes_stays_quick() {
+        let text: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        let mut e = ed(&text);
+        let snap = e.script_snapshot();
+        let ops: Vec<ScriptOp> = (0..10_000).map(|i| ScriptOp::SetLine(i, format!("changed {i}"))).collect();
+        let began = std::time::Instant::now();
+        e.apply_script_ops(&snap, &ops).unwrap();
+        let took = began.elapsed();
+        eprintln!("replay of 10000 SetLine ops: {took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert!(all(&e).starts_with("changed 0\nchanged 1\n"));
     }
 }
