@@ -8,6 +8,14 @@ use crate::keymap::event::{InputEvent, Key, Modifiers};
 
 pub struct CrosstermInput;
 
+/// The timeout for asking crossterm about input that is already there. With the `/dev/tty`
+/// reader (Linux) a zero timeout never looks at the buffer, so it gets a few microseconds. The
+/// reader rounds that down to a zero-millisecond poll, so nothing waits.
+#[cfg(target_os = "linux")]
+const NOW: Duration = Duration::from_micros(20);
+#[cfg(not(target_os = "linux"))]
+const NOW: Duration = Duration::ZERO;
+
 /// Whether stdin was a terminal when the editor started. `isatty` cannot be asked later,
 /// because it fails on a terminal that has hung up.
 static WAS_TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -76,7 +84,7 @@ impl InputHandler for CrosstermInput {
         if stdin_is_tty() && terminal_gone() {
             return Err(gone_error());
         }
-        if poll(Duration::ZERO)? {
+        if poll(NOW)? {
             self.read_one()
         } else {
             Ok(None)
@@ -116,7 +124,7 @@ impl CrosstermInput {
                 return Err(gone_error());
             }
             // events crossterm already holds, or bytes that are there right now
-            if poll(Duration::ZERO)? {
+            if poll(NOW)? {
                 return Ok(true);
             }
             return match wait_stdin(16) {

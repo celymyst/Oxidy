@@ -22,6 +22,12 @@ signal-hook = "0.3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# On Linux crossterm reads the terminal with a level-triggered poll. Its default reader
+# (mio, edge-triggered) leaves the tail of a burst larger than 1024 bytes unread until the
+# next byte arrives. Other systems keep the default reader, which is the one tested there.
+[target.'cfg(target_os = "linux")'.dependencies]
+crossterm = { version = "0.29.0", features = ["use-dev-tty"] }
+
 # GUI stuff
 wgpu = "26.0.1"
 wgpu_glyph = "0.26.0"
