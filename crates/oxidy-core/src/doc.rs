@@ -469,16 +469,16 @@ impl Document {
 
     fn raw_apply(&mut self, start: usize, end: usize, with: &str) -> String {
         let start_pos = self.text.pos_of(start);
-        let old_end = self.text.pos_of(end);
         let removed = self.text.slice(start, end);
+        // where the removed text ends follows from the text itself: no second look-up in the rope
+        let old_end = end_of(start_pos, &removed);
+        debug_assert_eq!(old_end, self.text.pos_of(end), "end of the removed text");
         self.text.remove(start, end);
         self.text.insert(start, with);
         // only the part that really differs moves marks and cursors: a line rewritten with one
         // word changed leaves everything else where it was
         let new_len = with.chars().count();
-        let (old, new): (Vec<char>, Vec<char>) = (removed.chars().collect(), with.chars().collect());
-        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+        let (prefix, suffix) = common_ends(&removed, with);
         let (s0, e0, n0) = (start + prefix, end - suffix, new_len - prefix - suffix);
         self.shift_marks(s0, e0, n0);
         self.version += 1;
@@ -596,6 +596,29 @@ impl Default for Document {
     }
 }
 
+/// Where text that starts at `start` ends.
+fn end_of(start: Pos, s: &str) -> Pos {
+    let chars = |t: &str| if t.is_ascii() { t.len() } else { t.chars().count() };
+    match s.rfind('\n') {
+        None => Pos { line: start.line, col: start.col + chars(s) },
+        Some(i) => Pos { line: start.line + s.matches('\n').count(), col: chars(&s[i + 1..]) },
+    }
+}
+
+/// How many chars two strings share at the start, and then at the end of what is left.
+fn common_ends(a: &str, b: &str) -> (usize, usize) {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut p = ab.iter().zip(bb).take_while(|(x, y)| x == y).count();
+    while p > 0 && !(a.is_char_boundary(p) && b.is_char_boundary(p)) {
+        p -= 1;
+    }
+    let mut s = ab[p..].iter().rev().zip(bb[p..].iter().rev()).take_while(|(x, y)| x == y).count();
+    while s > 0 && !(a.is_char_boundary(a.len() - s) && b.is_char_boundary(b.len() - s)) {
+        s -= 1;
+    }
+    (a[..p].chars().count(), a[a.len() - s..].chars().count())
+}
+
 fn push_merged(edits: &mut Vec<Edit>, edit: Edit) {
     if let Some(last) = edits.last_mut() {
         if last.removed.is_empty()
@@ -607,4 +630,57 @@ fn push_merged(edits: &mut Vec<Edit>, edit: Edit) {
         }
     }
     edits.push(edit);
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+
+    /// What the edit code did before: char vectors for both strings.
+    fn common_ends_by_chars(a: &str, b: &str) -> (usize, usize) {
+        let (old, new): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let prefix = old.iter().zip(&new).take_while(|(x, y)| x == y).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+        (prefix, suffix)
+    }
+
+    #[test]
+    fn the_shared_ends_of_two_strings_match_the_char_by_char_answer() {
+        let pieces = ["a", "b", "é", "è", "漢", "字", "\n", " ", "ab", "ée", "😀", "ß"];
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..20000 {
+            let mut a = String::new();
+            let mut b = String::new();
+            for _ in 0..next(7) {
+                a.push_str(pieces[next(pieces.len())]);
+            }
+            for _ in 0..next(7) {
+                b.push_str(pieces[next(pieces.len())]);
+            }
+            if next(2) == 0 {
+                // make them share a lot at both ends
+                let ac: Vec<char> = a.chars().collect();
+                let pre: String = ac[..next(ac.len() + 1)].iter().collect();
+                let suf: String = ac[next(ac.len() + 1)..].iter().collect();
+                b = format!("{pre}{b}{suf}");
+            }
+            assert_eq!(common_ends(&a, &b), common_ends_by_chars(&a, &b), "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_inserted_text_is_found_without_the_rope() {
+        let p = Pos { line: 3, col: 4 };
+        assert_eq!(end_of(p, ""), p);
+        assert_eq!(end_of(p, "abc"), Pos { line: 3, col: 7 });
+        assert_eq!(end_of(p, "é漢"), Pos { line: 3, col: 6 });
+        assert_eq!(end_of(p, "a\nbc"), Pos { line: 4, col: 2 });
+        assert_eq!(end_of(p, "a\n\n"), Pos { line: 5, col: 0 });
+    }
 }
