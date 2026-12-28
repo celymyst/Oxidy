@@ -75,10 +75,24 @@ pub struct KeyMap {
     pub rhs: Vec<KeyEvent>,
 }
 
+/// One key of a kind of view, like `x` in the directory listing, and the Ex line it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewMap {
+    pub kind: String,
+    pub key: KeyEvent,
+    pub line: String,
+}
+
+/// The kinds of view a key can be bound to. They are the names `ed.kind()` returns, without
+/// `file`: a file has the normal, insert and visual maps already.
+pub const VIEW_KINDS: &[&str] =
+    &["oil", "undotree", "locations", "git_status", "branches", "actions", "recover", "commands", "plain"];
+
 /// Key maps and leader entries, checked as they are added.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bindings {
     pub maps: Vec<KeyMap>,
+    pub view_maps: Vec<ViewMap>,
     pub tree: Tree,
 }
 
@@ -97,6 +111,27 @@ fn shown(keys: &[KeyEvent]) -> String {
 }
 
 impl Bindings {
+    /// Binds one key in every view of a kind to an Ex line (`set number`, or `:set number`).
+    /// Views have no insert mode, so the key is a single key.
+    pub fn add_view_map(&mut self, kind: &str, key: &str, line: &str) -> Result<(), String> {
+        if !VIEW_KINDS.contains(&kind) {
+            return Err(format!("`{kind}` is not a kind of view; the kinds are {}", VIEW_KINDS.join(", ")));
+        }
+        let keys = parse_keys(key);
+        let [ev] = keys[..] else {
+            return Err(format!("`{key}` is not one key; a view key is a single key like x, <CR> or <C-r>"));
+        };
+        let line = line.trim().trim_start_matches(':').trim();
+        if line.is_empty() {
+            return Err(format!("`{key}` runs nothing"));
+        }
+        if self.view_maps.iter().any(|m| m.kind == kind && m.key == ev) {
+            return Err(format!("`{key}` is already mapped in {kind} views"));
+        }
+        self.view_maps.push(ViewMap { kind: kind.to_string(), key: ev, line: line.to_string() });
+        Ok(())
+    }
+
     /// Adds a map from the keys `lhs` to the keys `rhs`, both in vim notation (`jk`, `<Esc>`).
     pub fn add_map(&mut self, mode: MapMode, lhs: &str, rhs: &str) -> Result<(), String> {
         let (l, r) = (parse_keys(lhs), parse_keys(rhs));

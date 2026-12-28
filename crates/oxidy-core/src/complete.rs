@@ -3,7 +3,6 @@
 
 use crate::editor::{CmdlineKind, Editor, Mode};
 use crate::key::{Key, KeyEvent};
-use crate::leader;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,21 +195,15 @@ impl Editor {
             if q.is_empty() || !q.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
                 return (String::new(), Vec::new());
             }
-            let mut hits: Vec<(bool, &leader::Named)> = leader::NAMED
-                .iter()
-                .filter(|n| n.name.contains(q))
-                .map(|n| (n.name.starts_with(q), n))
-                .collect();
-            hits.sort_by_key(|(prefix, _)| !*prefix);
-            let items = hits
+            let items = crate::registry::complete_commands(&self.all_commands(), q)
                 .into_iter()
                 .take(MAX_ITEMS)
-                .map(|(_, n)| Cand {
-                    text: n.name.to_string(),
-                    label: n.name.to_string(),
+                .map(|(text, c)| Cand {
+                    label: if c.args.is_empty() { text.clone() } else { format!("{text} {}", c.args) },
+                    text,
                     kind: CandKind::Command,
-                    keys: n.keys.to_string(),
-                    doc: n.doc.to_string(),
+                    keys: c.keys.clone(),
+                    doc: c.doc.clone(),
                 })
                 .collect();
             return (line[..lead].to_string(), items);

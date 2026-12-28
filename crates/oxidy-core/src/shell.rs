@@ -795,8 +795,12 @@ impl Editor {
         let cur = self.wins[self.active].doc;
         let used_elsewhere = self.wins.iter().enumerate().any(|(i, w)| i != self.active && w.doc == cur);
         let d = &self.docs[cur];
+        let has_path = doc.path.is_some();
         if d.path.is_none() && d.label.is_none() && !d.is_modified() && d.text.len_chars() == 0 && !used_elsewhere {
             self.docs[cur] = doc;
+            if has_path {
+                self.effects.push_back(crate::editor::Effect::Opened(cur));
+            }
             let w = &mut self.wins[self.active];
             w.cursor = 0;
             w.top = 0;
@@ -807,6 +811,9 @@ impl Editor {
         } else {
             self.docs.push(doc);
             let i = self.docs.len() - 1;
+            if has_path {
+                self.effects.push_back(crate::editor::Effect::Opened(i));
+            }
             let old = self.wins[self.active].doc;
             self.docs[old].last_cursor = self.wins[self.active].cursor;
             self.docs[old].last_top = self.wins[self.active].top;

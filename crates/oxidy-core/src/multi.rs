@@ -113,7 +113,8 @@ impl Editor {
         let primary_want = self.w().want;
         let was_multi = std::mem::replace(&mut self.in_multi, true);
         self.begin_tx();
-        self.doc_mut().hold = true;
+        // inside a script group `hold` is already set, and must stay set afterwards
+        let was_held = std::mem::replace(&mut self.doc_mut().hold, true);
 
         let mut done: Vec<(usize, bool)> = Vec::with_capacity(all.len());
         let mut want_after = primary_want;
@@ -142,7 +143,7 @@ impl Editor {
             done.push((now, is_primary));
         }
 
-        self.doc_mut().hold = false;
+        self.doc_mut().hold = was_held;
         self.in_multi = was_multi;
 
         let mut primary = self.cursor();

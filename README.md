@@ -111,11 +111,11 @@ It is still a script, so `let`, `if`, `for` and `import` work around the stateme
 
 **Language servers.** `lsp "name" "command arguments"` runs that server for the files of a language. The name works as in `lang`. An empty command (`lsp "python" "";`) turns the built-in server for that language off. Changing the entries restarts the running servers.
 
-**Key maps.** `map mode "keys" => "target";` with the mode `n` (normal), `i` (insert) or `v` (visual). Both sides are in vim notation (`<Esc>`, `<C-w>`, `<CR>`). Maps do not trigger other maps. A map cannot start the same way as another map in the same mode, because without a timeout there is no way to tell them apart, and the script says which two clash. In insert mode a map with several keys has to be plain characters; the first characters are typed and then taken back when the rest arrives, so `jk` leaves no trace. Normal and visual mode hold the first key until the next one shows whether it is a map, and pass the keys on when it is not.
+**Key maps.** `map mode "keys" => "target";` with the mode `n` (normal), `i` (insert) or `v` (visual), or a kind of view (see "Keys in views" below). Both sides are in vim notation (`<Esc>`, `<C-w>`, `<CR>`). Maps do not trigger other maps. A map cannot start the same way as another map in the same mode, because without a timeout there is no way to tell them apart, and the script says which two clash. In insert mode a map with several keys has to be plain characters; the first characters are typed and then taken back when the rest arrives, so `jk` leaves no trace. Normal and visual mode hold the first key until the next one shows whether it is a map, and pass the keys on when it is not.
 
 **Leader entries.** `leader "g d" "description" => target;` adds an entry to the which-key menu under `SPC`, with the keys as single characters separated by spaces (`SPC` for the space bar). The parent has to be a group: the standard ones are f, b, w, p, g, s, c, t and q, and `group "x" "name";` makes a new one (or renames an existing one). The target is `":cmd"` to run an Ex command, `":cmd "` with a trailing space to open the command line with that text, or keys in vim notation to feed as typed. An entry on a key that holds a group is an error.
 
-**Words that begin a statement.** `set`, `lang`, `theme`, `lsp`, `map`, `group` and `leader` are statements where a statement can start (the beginning of the file, or after `;`, `{` or `}`). Anywhere else they are ordinary names, so `let theme = 3;` and `#{ map: 1 }` still work.
+**Words that begin a statement.** `set`, `lang`, `theme`, `lsp`, `map`, `group`, `leader`, `command` and `hook` are statements where a statement can start (the beginning of the file, or after `;`, `{` or `}`). Anywhere else they are ordinary names, so `let theme = 3;` and `#{ map: 1 }` still work.
 
 **The older form.** Scripts that fill in the `oxidy` object keep working, in the same file as the statements; where both say something, the statements win.
 
@@ -129,6 +129,66 @@ oxidy.lsps["zig"] = #{ extensions: ["zig"], command: "zls" };
 The option names are the same as for `set`, with `number` and `relative_numbers` in place of `numbers`. A name it does not know, a theme that does not exist, or a color that is not `#rrggbb` is a warning in the echo line (the first one, and how many more), and the rest of the script still loads. A value of the wrong kind stops the load and names the setting. `oxidy.keymap` and `oxidy.statusbar` did nothing before and still do nothing; they are warnings now.
 
 Imported files (`import "sizes" as s;`) are read again on every reload, and editing one reloads the config. The watcher covers the config folder and its subfolders.
+
+## Commands, hooks and the help system
+
+The config can define commands and hooks. They run Rhai code with access to the editor through an `ed` handle.
+
+```rhai
+command "shout" "Upper-case the current line" => |ed| {
+    let n = ed.row();
+    ed.set_line(n, ed.line(n).to_upper());
+};
+
+command "todo" "Add a TODO line under the cursor" => |ed, args| {
+    ed.insert_line(ed.row() + 1, "TODO " + args);
+};
+
+hook save => |ed, path| {
+    if path.ends_with(".rs") { ed.shell("rustfmt --check " + path); }
+};
+```
+
+`command "name" "description" => |ed, args| { ... };` adds `:name`. The function takes `|ed, args|`, `|ed|` or `||`, and `args` is the text after the name. The description shows in `:commands`, in the command line completion and in `:describe-command`. A name is letters, digits, `-` and `_`, starts with a letter, and may not be a built-in command; two commands with one name in the same config are an error with the line. Commands run from the command line, from `M-x`, from a leader entry or a map (`leader "x s" "shout" => ":shout";`), and from Enter in the `:commands` view.
+
+`hook kind => |ed, arg| { ... };` runs on an event. `open` gets the path of a file buffer that was just opened (not a switch to one that was already loaded), `save` the path of a buffer that was just saved, `mode` the name of the mode that was entered (`normal`, `insert`, `visual`, `command` and so on, so typing `:` is a mode change too), and `start` runs once after the first config is applied. A hook that fails reports `hook save: line 4: ...` and does not stop the others.
+
+**What a script can do.** Lines and columns count from 1, and a range end is exclusive.
+
+- Read: `path()`, `name()`, `kind()` (`file`, or the kind of view, see below), `label()`, `root()`, `line_count()`, `line(n)`, `lines(first, last)`, `text()`, `row()`, `col()`, `mode()`, `selection()`, `word()`, `modified()`.
+- Change the text: `insert(text)` (types the text the way `a` would in normal mode, and at the cursor in insert mode), `set_line(n, text)`, `insert_line(n, text)`, `delete_lines(first, last)`, `replace(row1, col1, row2, col2, text)`.
+- Move and act: `move_to(row, col)`, `keys("dd")` (vim notation, as typed), `ex("set number")`, `open(path)`, `message(text)`, `error(text)`.
+- Views: `view("*notes*", text)` shows text in a read-only buffer, and `view_key("*notes*", "x", "ex line")` binds a key in that buffer.
+- Memory: `set_var(name, value)` and `get_var(name)` keep values between calls (`var` is reserved in Rhai, so the functions have other names).
+- Programs: `shell(cmd)` returns `#{ ok, code, out, err }`.
+
+One command or hook is one undo step, however many edits it makes. Edits go through the same path as typing, so the recovery copies, marks, other cursors and read-only buffers behave as usual: an edit on a read-only buffer is an error that names the command and line, and the edits before it stay.
+
+**Limits.** A script that runs 10 million operations or longer than 1.5 seconds is stopped with a message that names it, and the editor carries on. Programs started with `shell` get 5 seconds each and 8 seconds per run in total, with the output cut at 1 MB. A panic inside a script is caught like any other. The config itself has 3 seconds to finish. Scripts run on the main thread, so a slow command freezes the editor for that long; keep the work short.
+
+**Finding things.**
+
+- `:commands` lists every command with its keys and description (built-in, host and from your config). Enter on a line runs it, or starts it on the command line when it takes arguments.
+- `:keys` lists the keys, and `:help` is a short guide.
+- `:describe-key` waits for a key or a sequence and says what it does without running it (`g U U: Make the line uppercase`). It knows the vim keys, the leader menu, your maps, the keys of the view you are in and the keys of the file tree.
+- `:describe-command name` shows one command.
+- `M-x` (Alt-x in normal mode) opens the command line, which completes names from the same list.
+- `SPC h` opens a help group: `h` help, `c` commands, `k` keys, `d` describe a key, `f` describe a command.
+
+## Keys in views
+
+The directory listing (`:oil`), the undo tree, the grep and diagnostics lists, the git views, `:recover`, `:commands` and views made by scripts are buffers. Normal-mode maps, the leader menu, vim motions and scripts work in them like anywhere else, and `ed.kind()` tells a script which one it is in.
+
+Each kind also has a few keys of its own: Enter goes to the line's file, state or branch, `r` runs the command again, `q` closes, and `-` in Oil goes to the parent. `:describe-key` lists them. To add or change a key for every view of one kind, name the kind as the mode:
+
+```rhai
+map oil "x" => ":set norelativenumber";
+map git_status "<C-r>" => ":gstatus";
+```
+
+The kinds are `oil`, `undotree`, `locations` (grep, compile, diagnostics and definition lists), `git_status`, `branches`, `actions`, `recover`, `commands` and `plain` (views made by a script). The key is a single key, the target is an Ex line, and the config's key goes before the built-in one for that view. Script-made views can also get their own keys with `view_key`.
+
+The file tree on the left is the exception. It is a panel that draws itself, not a buffer, so scripts cannot read it and maps do not apply in it. `:describe-key` knows its keys while it has the focus.
 
 ## Files and crashes
 
@@ -150,6 +210,6 @@ Not covered: extended attributes and ACLs are not copied when a save replaces a 
 ## Known gaps
 
 - The window and the terminal were only run on Linux (the window under a software GL driver in Xvfb). The macOS paths, including the `pbcopy` and `pbpaste` clipboard commands and the state directory under `~/Library/Application Support`, have not been run on a Mac.
-- The config has no per-project file. Key maps have no timeout, so two maps that start the same way are refused. The older `oxidy.*` form cannot set per-language options, maps or leader entries.
+- The file tree is a panel and not a buffer, so scripts cannot read or change it. Scripts run on the editor's thread: a slow command freezes the editor until it ends or hits the 1.5 second limit. Hooks exist for open, save, mode changes and start only. The config has no per-project file. Key maps have no timeout, so two maps that start the same way are refused. The older `oxidy.*` form cannot set per-language options, maps or leader entries.
 - Snippet variable transforms (`${1/re/text/}`) are not applied; the placeholder is a plain mirror. `.` repeats a snippet as its default text. Placeholders are not tracked in Visual mode.
 - Tested against rust-analyzer, pyright, typescript-language-server and a scripted fake server. gopls, clangd and sourcekit-lsp are untested.

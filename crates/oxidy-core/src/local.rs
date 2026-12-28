@@ -27,6 +27,7 @@ impl Editor {
     /// let go.
     pub fn set_bindings(&mut self, b: &Bindings) {
         self.maps = b.maps.clone();
+        self.view_maps = b.view_maps.clone();
         self.leader_tree = b.tree.clone();
         self.map_held.clear();
         self.map_typed.clear();

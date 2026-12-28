@@ -447,7 +447,26 @@ fn write_command_saves() {
     e.feed_keys("xx:w<CR>");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "llo\n");
     assert!(!e.doc().is_modified());
-    assert_eq!(e.take_effects(), vec![Effect::Saved(0)]);
+    // reading the file into a buffer is reported too, for the `open` hooks
+    assert_eq!(e.take_effects(), vec![Effect::Opened(0), Effect::Saved(0)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn opening_a_file_that_is_already_loaded_is_not_an_opening() {
+    let dir = std::env::temp_dir().join(format!("oxidy-core-test-opened-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&a).unwrap();
+    e.open(&b).unwrap();
+    assert_eq!(e.take_effects(), vec![Effect::Opened(0), Effect::Opened(1)]);
+    e.open(&a).unwrap();
+    assert!(e.take_effects().is_empty(), "the buffer for a.txt was already there");
+    e.feed_keys(":scratch<CR>");
+    assert!(e.take_effects().is_empty(), "a scratch buffer has no file");
     std::fs::remove_dir_all(&dir).ok();
 }
 

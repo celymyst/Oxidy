@@ -11,6 +11,7 @@ use crate::core::types::{Cursor, Direction, EditorEvent, Size};
 use crate::core::editor::Editor;
 use crate::core::commands::registry::{self as command, CommandManager};
 use crate::plugins::plugin_manager::PluginManager;
+use crate::plugins::script::{self, HookKind};
 use crate::assist::Assist;
 use crate::ide::Ide;
 use crate::ui::mode::mode_info;
@@ -72,6 +73,20 @@ pub struct App {
     input_failing_since: Option<Instant>,
     /// When closing the window was refused because of unsaved buffers.
     close_asked: Option<Instant>,
+    /// Events that scripts have hooks for, waiting to run, with the argument each hook gets.
+    hook_queue: Vec<(HookKind, String)>,
+    /// The mode after the last key, to see when it changes.
+    last_mode: &'static str,
+    /// Set once the first config has been applied and the `start` hooks queued.
+    started: bool,
+}
+
+/// How many rounds of commands and hooks run after one key before the editor assumes scripts
+/// keep triggering each other.
+const MAX_ROUNDS: usize = 24;
+
+fn hook_name(kind: HookKind) -> &'static str {
+    HookKind::ALL.iter().find(|(_, k)| *k == kind).map(|(n, _)| *n).unwrap_or("?")
 }
 
 /// Turns a key from the terminal or window into the engine's key type.
@@ -162,6 +177,9 @@ impl App {
             stop: false,
             input_failing_since: None,
             close_asked: None,
+            hook_queue: Vec::new(),
+            last_mode: "normal",
+            started: false,
         }
     }
 
@@ -317,6 +335,8 @@ impl App {
             if !self.drain_editor_events() {
                 return false;
             }
+            // a write that the drain just saw can have a hook
+            self.run_host_requests();
             if !handled || started.elapsed() >= BATCH {
                 break;
             }
@@ -347,7 +367,14 @@ impl App {
                     self.assist.shutdown();
                     return false;
                 }
-                EditorEvent::SaveRequested(id) => self.assist.saved(&self.editor, id.0 as usize),
+                EditorEvent::SaveRequested(id) => {
+                    self.assist.saved(&self.editor, id.0 as usize);
+                    if self.plugins.scripts.has_hook(HookKind::Save) {
+                        if let Some(path) = self.editor.core.buffer_path(id.0 as usize) {
+                            self.hook_queue.push((HookKind::Save, path));
+                        }
+                    }
+                }
                 EditorEvent::None => {}
             }
         }
@@ -420,40 +447,90 @@ impl App {
         true
     }
 
-    /// Runs what the engine handed back: files to open and Ex commands it
-    /// does not know.
+    /// Runs what the engine handed back: files to open, Ex commands it does not know, and the
+    /// hooks that events asked for. A command or hook can cause more of the same, so this goes
+    /// round until nothing is left, up to `MAX_ROUNDS`.
     fn run_host_requests(&mut self) {
-        for path in std::mem::take(&mut self.editor.pending_open) {
-            self.open_file(path);
+        for _ in 0..MAX_ROUNDS {
+            self.collect_hook_events();
+            if self.editor.pending_open.is_empty() && self.editor.pending_ex.is_empty() && self.hook_queue.is_empty() {
+                return;
+            }
+            for path in std::mem::take(&mut self.editor.pending_open) {
+                self.open_file(path);
+            }
+            for line in std::mem::take(&mut self.editor.pending_ex) {
+                self.run_ex_request(&line);
+            }
+            for (kind, arg) in std::mem::take(&mut self.hook_queue) {
+                let funcs: Vec<rhai::FnPtr> = self.plugins.scripts.hooks_of(kind).map(|h| h.func.clone()).collect();
+                for f in funcs {
+                    self.run_script(&format!("hook {}", hook_name(kind)), &f, &arg);
+                }
+            }
+        }
+        self.editor.pending_open.clear();
+        self.editor.pending_ex.clear();
+        self.hook_queue.clear();
+        self.editor.core.report_error(format!("scripts kept triggering each other for {MAX_ROUNDS} rounds; the rest was dropped"));
+    }
+
+    /// Turns what happened since the last look into hook events: files opened, a mode change.
+    fn collect_hook_events(&mut self) {
+        let opened = std::mem::take(&mut self.editor.pending_opened);
+        if self.plugins.scripts.has_hook(HookKind::Open) {
+            self.hook_queue.extend(opened.into_iter().map(|p| (HookKind::Open, p)));
+        }
+        let mode = self.editor.core.mode_name();
+        if mode != self.last_mode {
+            self.last_mode = mode;
+            if self.plugins.scripts.has_hook(HookKind::Mode) {
+                self.hook_queue.push((HookKind::Mode, mode.to_string()));
+            }
+        }
+    }
+
+    /// One Ex line the core passed on.
+    fn run_ex_request(&mut self, line: &str) {
+        let mut words = line.split_whitespace().map(|s| s.to_string());
+        let Some(name) = words.next() else { return };
+        let args: Vec<String> = words.collect();
+
+        let rest = line.trim_start()[name.len()..].to_string();
+        if let Some(func) = self.plugins.scripts.command(&name).map(|c| c.func.clone()) {
+            self.run_script(&name, &func, rest.trim());
+            return;
+        }
+        if name == "config" {
+            // the config file, made folder and all if it is not there yet
+            let path = self.plugins.config_path.clone();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            self.open_file(path.to_string_lossy().to_string());
+            return;
+        }
+        if self.ide.handle(&name, &rest, &mut self.editor) {
+            return;
+        }
+        if self.assist.handle(&name, &rest, &mut self.editor) {
+            return;
         }
 
-        for line in std::mem::take(&mut self.editor.pending_ex) {
-            let mut words = line.split_whitespace().map(|s| s.to_string());
-            let Some(name) = words.next() else { continue };
-            let args: Vec<String> = words.collect();
+        if self.commands.contains(&name) {
+            let _ = self.commands.execute(&name, args, &mut self.editor);
+        } else {
+            self.editor.core.report_error(format!("E492: Not an editor command: {}", line));
+        }
+    }
 
-            let rest = line.trim_start()[name.len()..].to_string();
-            if name == "config" {
-                // the config file, made folder and all if it is not there yet
-                let path = self.plugins.config_path.clone();
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                self.open_file(path.to_string_lossy().to_string());
-                continue;
-            }
-            if self.ide.handle(&name, &rest, &mut self.editor) {
-                continue;
-            }
-            if self.assist.handle(&name, &rest, &mut self.editor) {
-                continue;
-            }
-
-            if self.commands.contains(&name) {
-                let _ = self.commands.execute(&name, args, &mut self.editor);
-            } else {
-                self.editor.core.report_error(format!("E492: Not an editor command: {}", line));
-            }
+    /// Runs a command or hook from the config. Its text changes are one undo step; an error
+    /// goes to the echo line with the name of what failed.
+    fn run_script(&mut self, what: &str, func: &rhai::FnPtr, arg: &str) {
+        let result = self.plugins.call_script(func, &mut self.editor.core, arg);
+        self.editor.sync();
+        if let Err(e) = result {
+            self.editor.core.report_error(format!("{what}: {e}"));
         }
     }
 
@@ -477,6 +554,13 @@ impl App {
         self.config_generation = self.plugins.generation;
         self.config = self.plugins.config.clone();
         self.apply_config();
+        self.editor.core.set_host_commands(script::command_infos(&self.plugins.scripts));
+        if !self.started {
+            self.started = true;
+            if self.plugins.scripts.has_hook(HookKind::Start) {
+                self.hook_queue.push((HookKind::Start, String::new()));
+            }
+        }
         if reloaded {
             self.editor.core.set_message("config reloaded");
         }

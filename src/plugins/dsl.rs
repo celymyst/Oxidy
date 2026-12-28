@@ -6,8 +6,11 @@
 //! theme "dusk" from "dark" { set bg = "#201008"; }
 //! lsp "zig" "zls";
 //! map i "jk" => "<Esc>";
+//! map oil "x" => ":set nonumber";
 //! group "g" "git";
 //! leader "g d" "git diff" => ":gdiff";
+//! command "shout" "Make the line loud" => |ed, args| { ed.set_line(ed.row(), ed.line(ed.row()).to_upper()); };
+//! hook save => |ed, path| { ed.message("saved " + path); };
 //! ```
 //!
 //! Each statement checks its names and values when it runs, so a mistake is reported with the
@@ -17,12 +20,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use oxidy_core::{Bindings, LangOpts, LocalOpts, MapMode};
-use rhai::{Dynamic, Engine, EvalAltResult, EvalContext, Expression, Position};
+use oxidy_core::{Bindings, LangOpts, LocalOpts, MapMode, VIEW_KINDS};
+use rhai::{Dynamic, Engine, EvalAltResult, EvalContext, Expression, FnPtr, Position};
 
 use crate::plugins::langs;
 use crate::plugins::lsp::LspConfig;
 use crate::plugins::options::Options;
+use crate::plugins::script::{self, HookKind, ScriptCommand, ScriptHook};
 use crate::plugins::theme::{self, Theme};
 
 type Res<T> = Result<T, Box<EvalAltResult>>;
@@ -186,6 +190,9 @@ pub struct Collected {
     pub lsps: HashMap<String, LspConfig>,
     pub bindings: Bindings,
     pub warnings: Vec<String>,
+    /// Commands and hooks, in the order they were written. They run later, not while the config does.
+    pub commands: Vec<ScriptCommand>,
+    pub hooks: Vec<ScriptHook>,
 }
 
 impl Collected {
@@ -213,7 +220,7 @@ impl Collected {
 }
 
 /// The words that begin a statement.
-const LEADING: &[&str] = &["set", "lang", "theme", "lsp", "map", "group", "leader"];
+const LEADING: &[&str] = &["set", "lang", "theme", "lsp", "map", "group", "leader", "command", "hook"];
 
 /// What the statement `word` is called inside the parser.
 const INTERNAL: &str = "__oxidy_";
@@ -254,7 +261,8 @@ pub fn register(engine: &mut Engine, state: Arc<Mutex<Collected>>) {
     register_lang(engine, state.clone());
     register_theme(engine, state.clone());
     register_lsp(engine, state.clone());
-    register_maps(engine, state);
+    register_maps(engine, state.clone());
+    register_scripts(engine, state);
 }
 
 fn text(c: &mut EvalContext, e: &Expression, what: &str) -> Res<String> {
@@ -445,11 +453,18 @@ fn register_maps(engine: &mut Engine, state: Arc<Mutex<Collected>>) {
             .register_custom_syntax(["__oxidy_map", "$ident$", "$expr$", "=>", "$expr$"], false, move |c, inp| {
                 let mode = inp[0].get_string_value().unwrap_or_default().to_string();
                 let (lhs, rhs) = (text(c, &inp[1], "the keys")?, text(c, &inp[2], "the target")?);
-                let Some(m) = MapMode::parse(&mode) else {
-                    return fail(format!("`{mode}` is not a mode; use n (normal), i (insert) or v (visual)"), inp[0].position());
-                };
                 let mut s = state.lock().unwrap();
-                s.bindings.add_map(m, &lhs, &rhs).or_else(|e| fail(e, inp[1].position()))?;
+                if let Some(m) = MapMode::parse(&mode) {
+                    s.bindings.add_map(m, &lhs, &rhs).or_else(|e| fail(e, inp[1].position()))?;
+                } else if VIEW_KINDS.contains(&mode.as_str()) {
+                    s.bindings.add_view_map(&mode, &lhs, &rhs).or_else(|e| fail(e, inp[1].position()))?;
+                } else {
+                    let kinds = VIEW_KINDS.join(", ");
+                    return fail(
+                        format!("`{mode}` is not a mode; use n (normal), i (insert) or v (visual), or a kind of view: {kinds}"),
+                        inp[0].position(),
+                    );
+                }
                 Ok(Dynamic::UNIT)
             })
             .unwrap();
@@ -473,6 +488,47 @@ fn register_maps(engine: &mut Engine, state: Arc<Mutex<Collected>>) {
             let keys = leader_keys(&keys).or_else(|e| fail(e, inp[0].position()))?;
             let mut s = state.lock().unwrap();
             s.bindings.add_leader(&keys, &desc, &target).or_else(|e| fail(e, inp[0].position()))?;
+            Ok(Dynamic::UNIT)
+        })
+        .unwrap();
+}
+
+/// The function a `command` or `hook` statement ends with.
+fn function(c: &mut EvalContext, e: &Expression) -> Res<FnPtr> {
+    match c.eval_expression_tree(e)?.try_cast::<FnPtr>() {
+        Some(f) => Ok(f),
+        None => fail("expected a function like |ed, args| { ... }".to_string(), e.position()),
+    }
+}
+
+fn register_scripts(engine: &mut Engine, state: Arc<Mutex<Collected>>) {
+    {
+        let state = state.clone();
+        engine
+            .register_custom_syntax(["__oxidy_command", "$expr$", "$expr$", "=>", "$func$"], false, move |c, inp| {
+                let (name, doc) = (text(c, &inp[0], "the name")?, text(c, &inp[1], "the description")?);
+                script::check_command_name(&name).or_else(|e| fail(e, inp[0].position()))?;
+                let func = function(c, &inp[2])?;
+                let mut s = state.lock().unwrap();
+                if s.commands.iter().any(|x| x.name == name) {
+                    return fail(format!("the command `{name}` is defined twice"), inp[0].position());
+                }
+                s.commands.push(ScriptCommand { name, doc, func });
+                Ok(Dynamic::UNIT)
+            })
+            .unwrap();
+    }
+    engine
+        .register_custom_syntax(["__oxidy_hook", "$ident$", "=>", "$func$"], false, move |c, inp| {
+            let word = inp[0].get_string_value().unwrap_or_default().to_string();
+            let Some(kind) = HookKind::parse(&word) else {
+                let names = HookKind::ALL.iter().map(|(n, _)| *n);
+                let near = nearest(&word, names.clone()).map(|n| format!(", did you mean `{n}`?")).unwrap_or_default();
+                let list = names.collect::<Vec<_>>().join(", ");
+                return fail(format!("`{word}` is not a hook{near} (the hooks are {list})"), inp[0].position());
+            };
+            let func = function(c, &inp[1])?;
+            state.lock().unwrap().hooks.push(ScriptHook { kind, func });
             Ok(Dynamic::UNIT)
         })
         .unwrap();
@@ -610,6 +666,17 @@ mod tests {
         assert!(err("leader \"y d\" \"x\" => \":w\";").contains("no group `y`"));
         assert!(err("leader \"f\" \"x\" => \":w\";").contains("is a group"));
         assert!(err("group \"\" \"x\";").contains("there are no keys"));
+    }
+
+    #[test]
+    fn a_map_can_name_a_kind_of_view() {
+        let c = run("map oil \"x\" => \":set number\";\nmap git_status \"<C-r>\" => \"gstatus\";\nmap undotree \"x\" => \"undotree\";").unwrap();
+        assert_eq!(c.bindings.view_maps.len(), 3);
+        assert_eq!(c.bindings.view_maps[0].line, "set number");
+        assert!(err("map oil \"xy\" => \"q\";").contains("is not one key"));
+        assert!(err("map oil \"x\" => \"q\";\nmap oil \"x\" => \"w\";").contains("already mapped in oil views"));
+        let m = err("map tree \"x\" => \"q\";");
+        assert!(m.contains("is not a mode") && m.contains("oil"), "{m}");
     }
 
     #[test]

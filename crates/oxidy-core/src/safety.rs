@@ -114,6 +114,8 @@ impl Editor {
     /// command, mode and extra cursors are dropped. The text is left as it is.
     pub fn reset_after_panic(&mut self) {
         self.yank_log = None;
+        self.group_depth = 0;
+        self.describing = None;
         for d in &mut self.docs {
             d.hold = false;
             d.commit_tx(0);

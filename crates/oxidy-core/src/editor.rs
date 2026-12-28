@@ -119,6 +119,9 @@ pub enum Effect {
     Open(String),
     /// An Ex command the core does not know; the host may handle it.
     Ex(String),
+    /// A file was read into a new buffer, with the index of that buffer. Opening a file that
+    /// is already loaded does not send it.
+    Opened(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +221,8 @@ pub struct Editor {
     pub(crate) leader_tree: crate::leader::Tree,
     /// Key maps from the config.
     pub(crate) maps: Vec<crate::bindings::KeyMap>,
+    /// Keys of one kind of view from the config.
+    pub(crate) view_maps: Vec<crate::bindings::ViewMap>,
     /// Keys typed in Normal or Visual mode that start a map and wait for the rest.
     pub(crate) map_held: Vec<KeyEvent>,
     /// Characters typed in Insert mode that start a map. They are in the text already and are
@@ -248,6 +253,16 @@ pub struct Editor {
     pub(crate) journal: Option<crate::recovery::Journal>,
     /// When the open files were last compared with the disk.
     pub(crate) disk_check: Option<std::time::Instant>,
+    /// How many `begin_group` calls are open.
+    pub(crate) group_depth: usize,
+    /// Keys typed since `:describe-key`, while it waits for the key to describe.
+    pub(crate) describing: Option<Vec<KeyEvent>>,
+    /// The mode `:describe-key` looks the keys up in: n, v or i.
+    pub(crate) describe_mode: &'static str,
+    /// Commands the host and its scripts add to the built-in ones, for `:commands` and `:help`.
+    pub(crate) host_cmds: Vec<crate::registry::CmdInfo>,
+    /// The names among them that run in a script and are sent to the host whole.
+    pub(crate) script_names: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -328,6 +343,7 @@ impl Editor {
             leader: None,
             leader_tree: crate::leader::Tree::standard(),
             maps: Vec::new(),
+            view_maps: Vec::new(),
             map_held: Vec::new(),
             map_typed: Vec::new(),
             mapping: 0,
@@ -346,6 +362,11 @@ impl Editor {
             complete_pending: false,
             journal: None,
             disk_check: None,
+            group_depth: 0,
+            describing: None,
+            describe_mode: "n",
+            host_cmds: Vec::new(),
+            script_names: std::collections::HashSet::new(),
         }
     }
 
@@ -591,6 +612,16 @@ impl Editor {
 
     pub fn feed_key(&mut self, ev: KeyEvent) {
         self.check_extras();
+        if self.describing.is_some() {
+            self.describe_step(ev);
+            return;
+        }
+        // M-x opens the command line, whose names complete as you type
+        if ev.mods.alt && !ev.mods.ctrl && ev.key == Key::Char('x') && matches!(self.mode, Mode::Normal) && self.parser.is_idle() {
+            self.start_cmdline(CmdlineKind::Ex, "");
+            self.after_key();
+            return;
+        }
         if self.popup.take().is_some() && ev.key == Key::Esc && self.mode == Mode::Normal {
             return;
         }

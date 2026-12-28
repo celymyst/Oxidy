@@ -245,6 +245,18 @@ impl Editor {
 
     /// Enter, q and r in a buffer that is a view. Returns false for other keys.
     pub(crate) fn view_key(&mut self, ev: KeyEvent) -> bool {
+        // keys that a script bound to this view come first
+        if let Some(line) = self.doc().keymap.iter().find(|(k, _)| *k == ev).map(|(_, l)| l.clone()) {
+            self.exec_ex(&line);
+            return true;
+        }
+        if !self.view_maps.is_empty() {
+            let kind = self.buffer_kind();
+            if let Some(line) = self.view_maps.iter().find(|m| m.kind == kind && m.key == ev).map(|m| m.line.clone()) {
+                self.exec_ex(&line);
+                return true;
+            }
+        }
         if ev.mods.ctrl || ev.mods.alt {
             return false;
         }
@@ -338,6 +350,7 @@ impl Editor {
                     self.exec_ex(&format!("recover {n}"));
                 }
             }
+            OutKind::Commands => self.commands_enter(&line),
             OutKind::Plain => {}
         }
     }

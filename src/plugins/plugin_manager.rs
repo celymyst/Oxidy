@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::plugins::config::{Config, Legacy};
 use crate::plugins::dsl::{self, Collected};
 use crate::plugins::options::Options;
+use crate::plugins::script::{ScriptHost, Scripts};
 use crate::plugins::theme::Theme;
 
 /// How long the file has to stay quiet before it is read again. Editors write a file in
@@ -37,9 +38,15 @@ pub struct PluginManager {
     pub generation: u64,
     /// Why the last load failed. The app takes it to show it once.
     pub last_error: Option<String>,
+    /// Why the script did not compile when the manager was made. `load_config` reports it,
+    /// because evaluating the empty script that stands in for it would clear `last_error`.
+    startup_error: Option<String>,
     /// Things in the script that are probably mistakes but do not stop it from loading. They
     /// belong to the config that is running now.
     pub warnings: Vec<String>,
+    /// The commands and hooks of the running config. They belong to `ast`.
+    pub scripts: Scripts,
+    host: ScriptHost,
     /// What the statements (`set`, `lang`, `theme` and so on) collect while a script runs.
     collected: Arc<Mutex<Collected>>,
     /// When the config file last changed, while a reload waits for it to settle.
@@ -86,6 +93,8 @@ impl PluginManager {
         engine.set_module_resolver(resolver(&config_path));
         let collected = Arc::new(Mutex::new(Collected::default()));
         dsl::register(&mut engine, collected.clone());
+        let host = ScriptHost::new();
+        host.prepare(&mut engine);
 
         let source = std::fs::read_to_string(&config_path).unwrap_or_default();
         let mut last_error = None;
@@ -104,11 +113,20 @@ impl PluginManager {
             config_path,
             rx: None,
             generation: 0,
-            last_error,
+            last_error: last_error.clone(),
+            startup_error: last_error,
             warnings: Vec::new(),
+            scripts: Scripts::default(),
+            host,
             collected,
             pending: None,
         }
+    }
+
+    /// Runs a command or hook of the running config on `core`, as one undo step. An error comes
+    /// back as text for the echo line; the editor is in order afterwards either way.
+    pub fn call_script(&self, func: &rhai::FnPtr, core: &mut oxidy_core::Editor, arg: &str) -> std::result::Result<Dynamic, String> {
+        self.host.call(&self.engine, &self.ast, func, core, arg)
     }
 
     /// Spawns a background thread that watches the config folder, imports included.
@@ -191,13 +209,17 @@ impl PluginManager {
     pub fn load_config(&mut self) {
         let ast = self.ast.clone();
         self.install(ast);
+        if let Some(e) = self.startup_error.take() {
+            self.last_error = Some(e);
+        }
     }
 
     fn install(&mut self, ast: rhai::AST) -> bool {
         match self.evaluate(&ast) {
-            Ok((conf, warnings)) => {
+            Ok((conf, warnings, scripts)) => {
                 self.ast = ast;
                 self.config = conf;
+                self.scripts = scripts;
                 self.warnings = warnings;
                 self.generation += 1;
                 self.last_error = None;
@@ -210,7 +232,7 @@ impl PluginManager {
         }
     }
 
-    fn evaluate(&mut self, ast: &rhai::AST) -> std::result::Result<(Config, Vec<String>), String> {
+    fn evaluate(&mut self, ast: &rhai::AST) -> std::result::Result<(Config, Vec<String>, Scripts), String> {
         let base = Config::default();
         // imported files are read again, not taken from the last run
         self.engine.set_module_resolver(resolver(&self.config_path));
@@ -224,13 +246,17 @@ impl PluginManager {
         }
         scope.set_value("oxidy", Dynamic::from_map(oxidy));
 
+        // a config that loops forever fails to load instead of freezing the editor
+        self.host.limit(Some(Duration::from_secs(3)));
         let ran = self.engine.eval_ast_with_scope::<()>(&mut scope, ast);
+        self.host.limit(None);
         let mut state = std::mem::take(&mut *self.collected.lock().unwrap());
         ran.map_err(|e| tidy(&e.to_string()))?;
         let value = scope.get_value::<Dynamic>("oxidy").unwrap_or(Dynamic::UNIT);
         let legacy = read_legacy(&value, &mut state.warnings)?;
 
         // the older form is the base; the statements win where both say something
+        let scripts = Scripts { commands: std::mem::take(&mut state.commands), hooks: std::mem::take(&mut state.hooks) };
         let mut warnings = std::mem::take(&mut state.warnings);
         let mut themes = legacy.themes.clone();
         for (name, t) in &state.themes {
@@ -269,7 +295,7 @@ impl PluginManager {
             langs: state.langs,
             bindings: state.bindings,
         };
-        Ok((conf.merge(&base), warnings))
+        Ok((conf.merge(&base), warnings, scripts))
     }
 }
 

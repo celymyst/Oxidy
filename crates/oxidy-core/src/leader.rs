@@ -98,6 +98,14 @@ static TOGGLE: &[Def] = &[
     run('h', "search highlight", "noh"),
 ];
 
+static HELP: &[Def] = &[
+    run('h', "help", "help"),
+    run('c', "list commands", "commands"),
+    run('k', "list keys", "keys"),
+    run('d', "describe a key", "describe-key"),
+    Def { key: 'f', desc: "describe a command", kind: DefKind::Prefill("describe-command ") },
+];
+
 static QUIT: &[Def] = &[
     run('q', "quit", "q"),
     run('w', "save and quit", "wq"),
@@ -115,6 +123,7 @@ static STANDARD: &[Def] = &[
     group('s', "+search", SEARCH),
     group('c', "+code", CODE),
     group('t', "+toggle", TOGGLE),
+    group('h', "+help", HELP),
     run('e', "file tree", "tree"),
     Def { key: ':', desc: "run command", kind: DefKind::Keys(":") },
     Def { key: '/', desc: "grep project", kind: DefKind::Prefill("grep ") },
@@ -373,6 +382,10 @@ pub static NAMED: &[Named] = &[
     Named { name: "diagnostic-next", keys: "SPC c n", doc: "Jump to the next diagnostic", line: "dnext" },
     Named { name: "diagnostic-previous", keys: "SPC c p", doc: "Jump to the previous diagnostic", line: "dprev" },
     Named { name: "git-status", keys: "SPC g s", doc: "Show changed files", line: "gstatus" },
+    Named { name: "help", keys: "SPC h h", doc: "Open the help view", line: "help" },
+    Named { name: "commands", keys: "SPC h c", doc: "List every command with its description", line: "commands" },
+    Named { name: "keys", keys: "SPC h k", doc: "List the keys with a description", line: "keys" },
+    Named { name: "describe-key", keys: "SPC h d", doc: "Press a key and see what it does", line: "describe-key" },
     Named { name: "quit", keys: "SPC q q", doc: "Close this window or leave the editor", line: "q" },
 ];
 

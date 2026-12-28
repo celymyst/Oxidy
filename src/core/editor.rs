@@ -33,6 +33,8 @@ pub struct Editor {
     pub pending_ex: Vec<String>,
     /// Paths from `:e`, waiting for the app to open them.
     pub pending_open: Vec<String>,
+    /// Paths of files read into new buffers, waiting for the `open` hooks.
+    pub pending_opened: Vec<String>,
     /// Current git branch of the project, empty outside a repository.
     pub branch: String,
 }
@@ -45,6 +47,7 @@ impl Editor {
             event_sender,
             pending_ex: Vec::new(),
             pending_open: Vec::new(),
+            pending_opened: Vec::new(),
             branch: String::new(),
         }
     }
@@ -80,7 +83,9 @@ impl Editor {
         self.core.scroll_lines(delta);
     }
 
-    fn sync(&mut self) {
+    /// Passes on what the core reported since the last key. A script that ran on the core calls
+    /// this afterwards, so what it did reaches the syntax colors and the app.
+    pub fn sync(&mut self) {
         let changes = self.core.doc_mut().drain_changes();
         if !changes.is_empty() {
             if let Some(path) = self.core.doc().path.as_ref().map(|p| p.to_string_lossy().to_string()) {
@@ -101,6 +106,11 @@ impl Editor {
                 }
                 Effect::Open(path) => self.pending_open.push(path),
                 Effect::Ex(line) => self.pending_ex.push(line),
+                Effect::Opened(doc) => {
+                    if let Some(path) = self.core.buffer_path(doc) {
+                        self.pending_opened.push(path);
+                    }
+                }
             }
         }
     }

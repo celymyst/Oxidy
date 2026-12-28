@@ -110,6 +110,15 @@ impl Editor {
             let expanded = if tail.is_empty() { n.line.to_string() } else { format!("{} {}", n.line, tail) };
             return self.run_ex(&expanded);
         }
+        // a command from a script goes to the host whole, whatever its name looks like
+        let head = &line[..head_end];
+        if self.script_names.contains(head) {
+            self.effects.push_back(Effect::Ex(line.to_string()));
+            return;
+        }
+        if self.run_registry_command(head, line[head_end..].trim_start()) {
+            return;
+        }
         let last_line = self.text().line_count() - 1;
         let cur_line = self.text().line_of(self.cursor());
         let mut rest = line;

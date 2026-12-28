@@ -84,6 +84,8 @@ pub enum OutKind {
     Actions,
     /// Entries of `:recover`; Enter opens the one under the cursor.
     Recover,
+    /// The command list; Enter runs the command on the line.
+    Commands,
     Plain,
 }
 
@@ -95,6 +97,9 @@ pub struct Document {
     pub blocked: bool,
     /// The Ex line that `r` runs again in an output buffer.
     pub rerun: Option<String>,
+    /// Keys that mean something in this buffer only, each with the Ex line it runs. Views use
+    /// it; a script adds to it.
+    pub keymap: Vec<(crate::key::KeyEvent, String)>,
     pub path: Option<PathBuf>,
     pub version: u64,
     pub final_newline: bool,
@@ -149,6 +154,7 @@ impl Document {
             readonly: false,
             blocked: false,
             rerun: None,
+            keymap: Vec::new(),
             path: None,
             version: 0,
             final_newline,
