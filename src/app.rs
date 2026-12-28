@@ -91,6 +91,9 @@ pub fn to_core_key(key: Key, mods: Modifiers) -> Option<KeyEvent> {
     Some(KeyEvent { key, mods })
 }
 
+/// The most work spent on queued keys before the screen is drawn.
+const BATCH: Duration = Duration::from_millis(8);
+
 impl App {
     pub fn new(size: Size, renderer: Box<dyn Renderer>, input: Box<dyn InputHandler>) -> Self {
         let commands = CommandManager::new();
@@ -291,21 +294,51 @@ impl App {
     }
 
     /// One pass of the main loop. Returns false when the editor should exit.
+    ///
+    /// Keys that are already waiting are all handled before the screen is drawn, up to
+    /// `BATCH` of work, so a held key or a long paste costs one frame per batch and not one
+    /// per key. Host requests and editor events run after every key, so a key that opens a
+    /// file or quits is finished before the next one is read.
     pub fn step(&mut self) -> bool {
         crate::guard::beat();
         if self.poll_signal() {
             return false;
         }
-        self.handle_input_event();
+        let started = Instant::now();
+        let mut handled = self.handle_input_event(true);
         if self.input_failing_since.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
             self.emergency_stop(129, "the terminal stopped answering");
             return false;
         }
 
         self.poll_plugin_events();
-        self.run_host_requests();
+        loop {
+            self.run_host_requests();
+            if !self.drain_editor_events() {
+                return false;
+            }
+            if !handled || started.elapsed() >= BATCH {
+                break;
+            }
+            self.sync_viewport();
+            handled = self.handle_input_event(false);
+        }
         self.poll_async();
+        if !self.drain_editor_events() {
+            return false;
+        }
 
+        self.sync_viewport();
+
+        self.renderer.begin_frame();
+        self.renderer.draw_buffer(&self.editor, &self.config);
+        self.renderer.end_frame();
+
+        true
+    }
+
+    /// Handles what the engine reported. False when the editor should exit.
+    fn drain_editor_events(&mut self) -> bool {
         while let Ok(event) = self.event_receiver.try_recv() {
             match event {
                 EditorEvent::QuitRequested => {
@@ -318,13 +351,6 @@ impl App {
                 EditorEvent::None => {}
             }
         }
-
-        self.sync_viewport();
-
-        self.renderer.begin_frame();
-        self.renderer.draw_buffer(&self.editor, &self.config);
-        self.renderer.end_frame();
-
         true
     }
 
@@ -371,23 +397,27 @@ impl App {
         }
     }
 
-    fn handle_input_event(&mut self) {
-        let input = match self.input.poll() {
+    /// Reads one event and handles it. With `wait` the read may take up to one tick.
+    /// True when an event was handled.
+    fn handle_input_event(&mut self, wait: bool) -> bool {
+        let polled = if wait { self.input.poll() } else { self.input.poll_ready() };
+        let input = match polled {
             Ok(Some(ev)) => {
                 self.input_failing_since = None;
                 ev
             }
             Ok(None) => {
                 self.input_failing_since = None;
-                return;
+                return false;
             }
             Err(_) => {
                 self.input_failing_since.get_or_insert_with(Instant::now);
-                return;
+                return false;
             }
         };
 
         self.handle_input(input);
+        true
     }
 
     /// Runs what the engine handed back: files to open and Ex commands it

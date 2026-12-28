@@ -64,29 +64,20 @@ fn gone_error() -> io::Error {
 impl InputHandler for CrosstermInput {
     fn poll(&mut self) -> io::Result<Option<InputEvent>> {
         if self.wait()? {
-            match read()? {
-                Event::Key(e) => {
-                    // Windows also reports key releases
-                    if e.kind == KeyEventKind::Release {
-                        return Ok(None);
-                    }
-                    Ok(Some(self.translate_key_event(e)))
-                }
-                Event::Resize(cols, rows) => Ok(Some(InputEvent::Resize { cols, rows })),
-                Event::Paste(text) => Ok(Some(InputEvent::Paste(text))),
-                Event::Mouse(e) => {
-                    match e.kind {
-                        MouseEventKind::ScrollDown => {
-                            Ok(Some(InputEvent::Scroll(Direction::Down)))
-                        }
-                        MouseEventKind::ScrollUp => {
-                            Ok(Some(InputEvent::Scroll(Direction::Up)))
-                        }
-                        _ => { Ok(None) }
-                    }
-                }
-                _ => Ok(None),
-            }
+            self.read_one()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// An event that is already waiting, without any delay.
+    fn poll_ready(&mut self) -> io::Result<Option<InputEvent>> {
+        #[cfg(unix)]
+        if stdin_is_tty() && terminal_gone() {
+            return Err(gone_error());
+        }
+        if poll(Duration::ZERO)? {
+            self.read_one()
         } else {
             Ok(None)
         }
@@ -94,6 +85,27 @@ impl InputHandler for CrosstermInput {
 }
 
 impl CrosstermInput {
+    /// Reads one event that is known to be there and turns it into ours.
+    fn read_one(&mut self) -> io::Result<Option<InputEvent>> {
+        match read()? {
+            Event::Key(e) => {
+                // Windows also reports key releases
+                if e.kind == KeyEventKind::Release {
+                    return Ok(None);
+                }
+                Ok(Some(self.translate_key_event(e)))
+            }
+            Event::Resize(cols, rows) => Ok(Some(InputEvent::Resize { cols, rows })),
+            Event::Paste(text) => Ok(Some(InputEvent::Paste(text))),
+            Event::Mouse(e) => match e.kind {
+                MouseEventKind::ScrollDown => Ok(Some(InputEvent::Scroll(Direction::Down))),
+                MouseEventKind::ScrollUp => Ok(Some(InputEvent::Scroll(Direction::Up))),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// True when an event can be read without waiting. Waits up to 16 ms for one.
     fn wait(&self) -> io::Result<bool> {
         #[cfg(unix)]
